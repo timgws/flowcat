@@ -4,47 +4,26 @@
 //! frozen [`SttService`]/[`LlmService`]/[`TtsService`] (in [`crate::service`]) into
 //! a pipeline node.
 //!
-//! These were the tiny adapters previously living in `service/mod.rs`'s
-//! `#[cfg(test)]` block; promoted here as public processors so the cascaded
-//! builder ([`crate::pipeline::cascaded`]) and provider implementations compose
-//! them without re-declaring them. The service **traits** stay frozen in
-//! [`crate::service`]; this file only wraps them.
-//!
-//! ## Where the round-trip is driven (and why ordering is preserved)
-//!
-//! The framework rule ([`FrameProcessor::process_frame`]) is **"must not block"**:
-//! a *long-lived, unsolicited* reader (a streaming STT WebSocket that emits
-//! transcriptions with no triggering frame) belongs in an **internally-spawned task**
-//! — exactly how `RealtimeServiceProcessor` (`pipeline::s2s`) spawns its
-//! `next_event` reader. **That reader lives inside the provider impl** (in
-//! `flowcat-services`): the frozen trait methods (`run_stt` → `Vec<Frame>`,
-//! `run_llm` → a stream, `run_tts` → `Vec<Frame>`) are the *bounded, per-trigger*
-//! request side that the streaming reader hands results to. So a real Deepgram
-//! `run_stt` returns quickly (it forwards whatever its background WS reader has
-//! decoded), and these adapters simply **`await` that bounded call in
-//! `process_frame`**, pushing the produced frames downstream in order.
-//!
-//! Awaiting the bounded call here (rather than detaching it into a fresh task per
-//! frame) is what keeps the pipeline correct: a detached task would race the
-//! lifecycle frames — a `Frame::End` queued right after one `InputAudio` would drain
-//! and tear down the downstream STT/LLM/TTS processors **before** the detached
-//! task's `push_down` arrived, dropping the turn. The `.await` here yields to the
-//! runtime (so the per-processor task loop stays responsive between frames) yet
-//! guarantees the produced frames are enqueued downstream *before* this processor
-//! returns and the next (possibly terminal) frame is handled — mirroring the s2s
-//! realtime processor, which likewise `await`s its bounded `send_audio` inline and
-//! only spawns the *unsolicited* event reader.
-//!
-//! The wrapped service is held behind a `tokio::sync::Mutex` (an async lock, safe
-//! across `.await`; never a `std::sync::Mutex`) so the provider impl can share it
-//! with its own internal reader task without a "std guard held across await" hazard.
+//! Legacy services run one bounded request inline. Streaming services own their
+//! I/O inside a session. An adapter task pumps events concurrently with commands
+//! so both directions can make progress under bounded backpressure. Graceful
+//! shutdown joins the pump before the runtime forwards End.
 
 use std::sync::Arc;
 
+use super::{
+    text_aggregation::TextBuffer, Aggregation, Endpointing, Session, SttCommand, TtsCommand,
+};
+use crate::processor::{
+    frame::{Direction, FrameMeta},
+    StopReason,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::{sleep_until, Instant};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::error::Result;
 use crate::processor::frame::{Frame, LlmContext, ServiceKind, StartParams};
@@ -56,6 +35,32 @@ use crate::service::{LlmService, SttService, TtsService};
 // SttProcessor — wraps an SttService.
 // ===========================================================================
 
+struct Recognition {
+    commands: mpsc::Sender<SttCommand>,
+    pump: AbortOnDropHandle<()>,
+}
+
+impl Recognition {
+    fn spawn(mut session: Session<SttCommand>, link: Link, cancel: CancellationToken) -> Self {
+        let commands = session.commands.clone();
+        let pump = AbortOnDropHandle::new(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (),
+                _ = async {
+                    while let Some(event) = session.events.recv().await {
+                        link.push_down(event).await;
+                    }
+                    if let Err(e) = session.join().await {
+                        link.push_error(format!("stt: {e}"), false).await;
+                    }
+                } => (),
+            }
+        }));
+        Self { commands, pump }
+    }
+}
+
 /// Wraps an [`SttService`]: on `InputAudio`, run STT and forward its frames
 /// downstream; on [`Frame::SttMute`] toggles the service's mute; everything else
 /// passes through unchanged.
@@ -63,6 +68,9 @@ pub struct SttProcessor<S: SttService> {
     /// The wrapped STT service (shared so a provider impl can also drive its own
     /// internal streaming reader from the same handle).
     svc: Arc<Mutex<S>>,
+    mode: Option<Endpointing>,
+    cancel: CancellationToken,
+    recognition: Option<Recognition>,
     /// Audio seconds forwarded to STT since the last `SttUsage` flush. Flushed
     /// each ~1s as a `Frame::Metrics(SttUsage)` so the recorder can fold it into
     /// `usage_metrics` for per-minute billing.
@@ -73,8 +81,11 @@ impl<S: SttService> SttProcessor<S> {
     /// Wrap `svc` as a pipeline processor.
     pub fn new(svc: S) -> Self {
         Self {
+            mode: svc.streaming_mode(),
             svc: Arc::new(Mutex::new(svc)),
             pending_audio_seconds: 0.0,
+            recognition: None,
+            cancel: CancellationToken::new(),
         }
     }
 }
@@ -88,7 +99,21 @@ impl<S: SttService + 'static> FrameProcessor for SttProcessor<S> {
     }
 
     async fn start(&mut self, _s: &ProcessorSetup, p: &StartParams) -> Result<()> {
+        self.cancel = _s.cancel.clone();
         self.svc.lock().await.start(p).await
+    }
+
+    async fn stop(&mut self, reason: StopReason) -> Result<()> {
+        if let Some(recognition) = self.recognition.take() {
+            if reason == StopReason::EndOfTask {
+                let _ = recognition.commands.send(SttCommand::Finish).await;
+                recognition
+                    .pump
+                    .await
+                    .map_err(|_| crate::FlowcatError::Session("recognition pump failed".into()))?;
+            }
+        }
+        Ok(())
     }
 
     fn can_generate_metrics(&self) -> bool {
@@ -96,21 +121,55 @@ impl<S: SttService + 'static> FrameProcessor for SttProcessor<S> {
     }
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
+        if let Frame::InputAudio(audio) = &env.frame {
+            // Accrue the audio duration fed to STT (the billable basis for
+            // per-minute streaming STT); flush as an `SttUsage` metric each ~1s.
+            let channels = audio.num_channels.max(1) as f64;
+            self.pending_audio_seconds +=
+                audio.pcm.len() as f64 / channels / audio.sample_rate.max(1) as f64;
+            if self.pending_audio_seconds >= 1.0 {
+                link.push_down(Frame::Metrics(vec![MetricsData::SttUsage {
+                    processor: "stt".to_string(),
+                    audio_seconds: self.pending_audio_seconds,
+                }]))
+                .await;
+                self.pending_audio_seconds = 0.0;
+            }
+        }
+        if let Some(mode) = self.mode {
+            let command = match &env.frame {
+                Frame::InputAudio(audio) => Some(SttCommand::Audio(audio.clone())),
+                Frame::SttMute(muted) => Some(SttCommand::Mute(*muted)),
+                Frame::UserStoppedSpeaking if mode == Endpointing::Manual => {
+                    Some(SttCommand::Finalize)
+                }
+                Frame::BotStartedSpeaking => Some(SttCommand::AgentSpeaking(true)),
+                Frame::BotStoppedSpeaking => Some(SttCommand::AgentSpeaking(false)),
+                _ => None,
+            };
+            if let Some(command) = command {
+                // Link is first available here. Keep one reader across all turns.
+                if self.recognition.is_none() {
+                    let session = self.svc.lock().await.open_stream()?;
+                    self.recognition = Some(Recognition::spawn(
+                        session,
+                        link.clone(),
+                        self.cancel.clone(),
+                    ));
+                }
+                if let Some(recognition) = &self.recognition {
+                    // The reader reports worker failure exactly once. Never replay
+                    // audio into a new session after a disconnect.
+                    let _ = recognition.commands.send(command).await;
+                }
+            }
+            if !matches!(env.frame, Frame::InputAudio(_)) {
+                link.push(env.meta, env.frame, env.direction).await;
+            }
+            return Ok(());
+        }
         match &env.frame {
             Frame::InputAudio(audio) => {
-                // Accrue the audio duration fed to STT (the billable basis for
-                // per-minute streaming STT); flush as an `SttUsage` metric each ~1s.
-                let channels = audio.num_channels.max(1) as f64;
-                self.pending_audio_seconds +=
-                    audio.pcm.len() as f64 / channels / audio.sample_rate.max(1) as f64;
-                if self.pending_audio_seconds >= 1.0 {
-                    link.push_down(Frame::Metrics(vec![MetricsData::SttUsage {
-                        processor: "stt".to_string(),
-                        audio_seconds: self.pending_audio_seconds,
-                    }]))
-                    .await;
-                    self.pending_audio_seconds = 0.0;
-                }
                 // Bounded round-trip: the (streaming) provider impl returns whatever
                 // its internal reader has decoded. Await it so the produced frames
                 // are enqueued downstream in order before the next frame is handled.
@@ -299,6 +358,126 @@ impl<L: LlmService + 'static> FrameProcessor for LlmProcessor<L> {
 // TtsProcessor — wraps a TtsService.
 // ===========================================================================
 
+struct Synthesis {
+    input: mpsc::Sender<String>,
+    pump: AbortOnDropHandle<()>,
+}
+
+async fn feed_text(
+    mut input: mpsc::Receiver<String>,
+    commands: mpsc::Sender<TtsCommand>,
+    config: Aggregation,
+) -> std::result::Result<(), mpsc::error::SendError<TtsCommand>> {
+    let delay = config.max_delay;
+    let mut buffer = TextBuffer::new(config);
+    let mut deadline = Instant::now();
+    loop {
+        let chunks = tokio::select! {
+            biased;
+            _ = sleep_until(deadline), if !buffer.is_empty() => vec![buffer.take()],
+            token = input.recv() => {
+                let Some(token) = token else { break };
+                let empty = buffer.is_empty();
+                let chunks = buffer.push(&token);
+                if empty || !chunks.is_empty() {
+                    deadline = Instant::now() + delay;
+                }
+                chunks
+            }
+        };
+        for chunk in chunks {
+            if chunk.trim().is_empty() {
+                continue;
+            }
+            commands.send(TtsCommand::Text(chunk)).await?;
+            commands.send(TtsCommand::Flush).await?;
+        }
+    }
+    let tail = buffer.take();
+    if !tail.trim().is_empty() {
+        commands.send(TtsCommand::Text(tail)).await?;
+        commands.send(TtsCommand::Flush).await?;
+    }
+    commands.send(TtsCommand::Finish).await
+}
+
+async fn synthesis_events(mut session: Session<TtsCommand>, link: &Link, generation: Option<u64>) {
+    let push = |frame: Frame| async move {
+        let mut meta = FrameMeta::new(&frame);
+        if let Some(id) = generation {
+            meta.extra = Some(Arc::new(serde_json::Map::from_iter([(
+                "generation".into(),
+                json!(id),
+            )])));
+        }
+        link.push(meta, frame, Direction::Downstream).await;
+    };
+    let mut started = false;
+    while let Some(frame) = session.events.recv().await {
+        match frame {
+            Frame::TtsAudio { audio, .. } => {
+                if !started {
+                    push(Frame::TtsStarted { context_id: None }).await;
+                    started = true;
+                }
+                push(Frame::OutputAudio(audio)).await;
+            }
+            Frame::TtsStarted { .. } | Frame::TtsStopped { .. } => (),
+            other => push(other).await,
+        }
+    }
+    match session.join().await {
+        Ok(()) if started => push(Frame::TtsStopped { context_id: None }).await,
+        Ok(()) => (),
+        Err(e) => link.push_error(format!("tts: {e}"), false).await,
+    }
+}
+
+impl Synthesis {
+    fn spawn(
+        session: Session<TtsCommand>,
+        config: Aggregation,
+        link: Link,
+        generation: Option<u64>,
+        mut clock: Option<watch::Receiver<u64>>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let (input, rx) = mpsc::channel(8);
+        let pump = AbortOnDropHandle::new(tokio::spawn(async move {
+            let obsolete = async {
+                if let Some(ref mut clock) = clock {
+                    let _ = clock.wait_for(|id| Some(*id) != generation).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let feed = feed_text(rx, session.commands.clone(), config);
+            let events = synthesis_events(session, &link, generation);
+            tokio::pin!(events);
+            // A generation change drops all pending sends, including a full sink.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (),
+                _ = obsolete => (),
+                _ = async {
+                    tokio::select! {
+                        _ = &mut events => (),
+                        _ = feed => events.await,
+                    }
+                } => (),
+            }
+        }));
+        Self { input, pump }
+    }
+
+    async fn finish(self) -> Result<()> {
+        drop(self.input);
+        self.pump
+            .await
+            .map_err(|_| crate::FlowcatError::Session("synthesis pump failed".into()))
+    }
+}
+
 /// Wraps a [`TtsService`]: on `TtsSpeak`/`LlmText`, synthesize and forward audio
 /// frames (mapping `TtsAudio` → `OutputAudio` so a transport-out sink can play it).
 ///
@@ -308,14 +487,91 @@ impl<L: LlmService + 'static> FrameProcessor for LlmProcessor<L> {
 pub struct TtsProcessor<T: TtsService> {
     /// The wrapped TTS service.
     svc: Arc<Mutex<T>>,
+    aggregation: Option<Aggregation>,
+    generation: Option<watch::Receiver<u64>>,
+    cancel: CancellationToken,
+    active: Option<Synthesis>,
 }
 
 impl<T: TtsService> TtsProcessor<T> {
     /// Wrap `svc` as a pipeline processor.
     pub fn new(svc: T) -> Self {
         Self {
+            aggregation: svc.aggregation(),
+            generation: None,
+            cancel: CancellationToken::new(),
+            active: None,
             svc: Arc::new(Mutex::new(svc)),
         }
+    }
+
+    /// Cancel a response as soon as its originating generation is obsolete.
+    pub fn with_generation(mut self, generation: watch::Receiver<u64>) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        if let Some(active) = self.active.take() {
+            active.finish().await?;
+        }
+        Ok(())
+    }
+
+    async fn stream(&mut self, env: Envelope, link: &Link, config: Aggregation) -> Result<()> {
+        let tag = env
+            .meta
+            .extra
+            .as_ref()
+            .and_then(|m| m.get("generation"))
+            .and_then(|v| v.as_u64());
+        let current = self.generation.as_ref().map(|rx| *rx.borrow());
+        if matches!((tag,current), (Some(a),Some(b)) if a != b) {
+            return Ok(());
+        }
+        let explicit = matches!(env.frame, Frame::TtsSpeak { .. });
+        if explicit || matches!(env.frame, Frame::LlmResponseStart) {
+            self.finish().await?;
+            let session = self.svc.lock().await.open_stream()?;
+            self.active = Some(Synthesis::spawn(
+                session,
+                config,
+                link.clone(),
+                tag.or(current),
+                self.generation.clone(),
+                self.cancel.clone(),
+            ));
+        }
+        match env.frame {
+            Frame::LlmResponseStart => (),
+            Frame::TtsSpeak { text, .. } | Frame::LlmText(text) => {
+                if let Some(active) = &self.active {
+                    // Bound each queued string even when TtsSpeak carries a long response.
+                    let mut remaining = text.as_str();
+                    while !remaining.is_empty() {
+                        let mut split = remaining.len().min(4096);
+                        while !remaining.is_char_boundary(split) {
+                            split -= 1;
+                        }
+                        if active
+                            .input
+                            .send(remaining[..split].to_owned())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        remaining = &remaining[split..];
+                    }
+                }
+                if explicit {
+                    self.finish().await?;
+                }
+            }
+            Frame::LlmResponseEnd => self.finish().await?,
+            other => link.push(env.meta, other, env.direction).await,
+        }
+        Ok(())
     }
 
     /// Synthesize `text`, mapping each `TtsAudio` to `OutputAudio` for the sink.
@@ -358,7 +614,25 @@ impl<T: TtsService + 'static> FrameProcessor for TtsProcessor<T> {
     }
 
     async fn start(&mut self, _s: &ProcessorSetup, p: &StartParams) -> Result<()> {
+        self.cancel = _s.cancel.clone();
         self.svc.lock().await.start(p).await
+    }
+
+    async fn stop(&mut self, reason: StopReason) -> Result<()> {
+        if reason == StopReason::EndOfTask {
+            self.finish().await?;
+        } else {
+            self.active = None;
+        }
+        Ok(())
+    }
+
+    async fn on_interruption(&mut self) -> Result<()> {
+        // A delayed interruption can reach us after fresh work has begun.
+        if self.generation.is_none() {
+            self.active = None;
+        }
+        Ok(())
     }
 
     fn can_generate_metrics(&self) -> bool {
@@ -366,6 +640,9 @@ impl<T: TtsService + 'static> FrameProcessor for TtsProcessor<T> {
     }
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
+        if let Some(config) = self.aggregation.clone() {
+            return self.stream(env, link, config).await;
+        }
         match &env.frame {
             // The assistant aggregator emits one TtsSpeak per assembled utterance.
             Frame::TtsSpeak { text, .. } => {
@@ -616,5 +893,234 @@ mod tests {
         }))
         .await;
         assert_eq!(tap.llm_text.lock().unwrap().len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::processor::frame::AudioFrame;
+    use crate::processor::{frame::Direction, StopReason};
+    use crate::processor::{runtime::channel, Clock, ProcessorRx};
+    use crate::service::{Aggregation, Endpointing, Session, SttCommand, TtsCommand};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    fn test_link() -> (Link, ProcessorRx) {
+        let (tx, rx) = channel("sink".into(), 1);
+        (
+            Link {
+                next: Some(tx),
+                prev: None,
+                name: "test".into(),
+                clock: Clock::new(),
+                observer: None,
+                enable_metrics: false,
+                enable_usage_metrics: false,
+                ttfb_start: Arc::default(),
+                processing_start: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    fn down(frame: Frame) -> Envelope {
+        Envelope::new(frame, Direction::Downstream)
+    }
+
+    struct Synth;
+    #[async_trait]
+    impl TtsService for Synth {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn sample_rate(&self) -> u32 {
+            16000
+        }
+        async fn start(&mut self, _: &StartParams) -> Result<()> {
+            Ok(())
+        }
+        async fn run_tts(&mut self, _: &str) -> Result<Vec<Frame>> {
+            panic!("legacy TTS")
+        }
+        fn aggregation(&self) -> Option<Aggregation> {
+            Some(Aggregation {
+                max_delay: Duration::from_millis(10),
+                ..Aggregation::default()
+            })
+        }
+        fn open_stream(&mut self) -> Result<Session<TtsCommand>> {
+            Ok(Session::spawn(1, |mut commands, events| async move {
+                let mut text = String::new();
+                while let Some(command) = commands.recv().await {
+                    match command {
+                        TtsCommand::Text(chunk) => text.push_str(&chunk),
+                        TtsCommand::Flush => {
+                            let pcm = text.drain(..).map(|c| c as i16).collect();
+                            if events
+                                .send(Frame::TtsAudio {
+                                    audio: Arc::new(AudioFrame::mono(pcm, 16000)),
+                                    context_id: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        TtsCommand::Finish => break,
+                    }
+                }
+                Ok(())
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn timer_emits_before_response_end_and_stale_audio_is_cancelled_under_backpressure() {
+        let (link, mut rx) = test_link();
+        let (tx, generation) = tokio::sync::watch::channel(7);
+        let mut tts = TtsProcessor::new(Synth).with_generation(generation);
+        let mut start = down(Frame::LlmResponseStart);
+        start.meta.extra = Some(Arc::new(
+            serde_json::from_value(json!({"generation":7})).unwrap(),
+        ));
+        tts.process_frame(down(Frame::LlmText("ignored".into())), &link)
+            .await
+            .unwrap();
+        tts.process_frame(start.clone(), &link).await.unwrap();
+        tts.process_frame(down(Frame::LlmText("ok".into())), &link)
+            .await
+            .unwrap();
+        let started = timeout(Duration::from_secs(2), rx.normal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(started.frame, Frame::TtsStarted { .. }));
+        assert_eq!(started.meta.extra.unwrap()["generation"], 7);
+        let out = timeout(Duration::from_secs(2), rx.normal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.meta.extra.unwrap()["generation"], 7);
+        assert!(matches!(out.frame, Frame::OutputAudio(a) if a.pcm.as_slice() == [111,107]));
+        link.push_down(Frame::Text("full".into())).await;
+        tts.process_frame(down(Frame::LlmText("a,b,c,d,e,f.".into())), &link)
+            .await
+            .unwrap();
+        let mut end = Box::pin(tts.process_frame(down(Frame::LlmResponseEnd), &link));
+        assert!(timeout(Duration::from_millis(30), &mut end).await.is_err());
+        tx.send(8).unwrap();
+        timeout(Duration::from_secs(2), end).await.unwrap().unwrap();
+        rx.normal.recv().await.unwrap();
+        tts.process_frame(start, &link).await.unwrap();
+        tts.process_frame(down(Frame::LlmText("stale".into())), &link)
+            .await
+            .unwrap();
+        tts.process_frame(down(Frame::LlmResponseEnd), &link)
+            .await
+            .unwrap();
+        assert!(rx.normal.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_speech_drains_before_stop() {
+        let (link, mut rx) = test_link();
+        let mut tts = TtsProcessor::new(Synth);
+        let run = tts.process_frame(
+            down(Frame::TtsSpeak {
+                text: "hi".into(),
+                append_to_context: None,
+            }),
+            &link,
+        );
+        let observe = async {
+            assert!(matches!(
+                rx.normal.recv().await.unwrap().frame,
+                Frame::TtsStarted { .. }
+            ));
+            assert!(
+                matches!(rx.normal.recv().await.unwrap().frame,Frame::OutputAudio(a) if a.pcm.as_slice()==[104,105])
+            );
+            assert!(matches!(
+                rx.normal.recv().await.unwrap().frame,
+                Frame::TtsStopped { .. }
+            ));
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(run, observe).0.unwrap()
+        })
+        .await
+        .unwrap();
+    }
+
+    struct Recognizer(Endpointing);
+    #[async_trait]
+    impl SttService for Recognizer {
+        fn name(&self) -> &str {
+            "test"
+        }
+        async fn start(&mut self, _: &StartParams) -> Result<()> {
+            Ok(())
+        }
+        async fn run_stt(&mut self, _: Arc<AudioFrame>) -> Result<Vec<Frame>> {
+            panic!("legacy STT")
+        }
+        async fn set_muted(&mut self, _: bool) {}
+        fn streaming_mode(&self) -> Option<Endpointing> {
+            Some(self.0)
+        }
+        fn open_stream(&mut self) -> Result<Session<SttCommand>> {
+            Ok(Session::spawn(1, |mut commands, events| async move {
+                let mut trace = String::new();
+                while let Some(command) = commands.recv().await {
+                    match command {
+                        SttCommand::Audio(_) => trace.push('a'),
+                        SttCommand::Finalize => trace.push('f'),
+                        SttCommand::Finish => {
+                            events
+                                .send(Frame::Transcription {
+                                    text: trace,
+                                    user_id: "user".into(),
+                                    language: None,
+                                    final_: true,
+                                })
+                                .await
+                                .unwrap();
+                            break;
+                        }
+                        _ => (),
+                    }
+                }
+                Ok(())
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_manual_endpoint_finalizes_and_terminal_drains_late_events() {
+        for (mode, expected) in [(Endpointing::Manual, "af"), (Endpointing::Provider, "a")] {
+            let (link, mut rx) = test_link();
+            let mut stt = SttProcessor::new(Recognizer(mode));
+            stt.process_frame(
+                down(Frame::InputAudio(Arc::new(AudioFrame::mono(
+                    vec![1],
+                    16000,
+                )))),
+                &link,
+            )
+            .await
+            .unwrap();
+            stt.process_frame(down(Frame::UserStoppedSpeaking), &link)
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(2), stt.stop(StopReason::EndOfTask))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(rx.normal.try_recv().unwrap().frame, Frame::Transcription{text,..} if text==expected)
+            );
+        }
     }
 }
