@@ -60,9 +60,62 @@ impl TextBuffer {
         self.text.is_empty()
     }
 
+    fn pending_numeric_boundary(&self) -> bool {
+        let mut it = self.text.chars().rev();
+        let eligible = match it.next() {
+            Some('.') => true,
+            Some(',' | ':') => self.config.strategy == AggregationStrategy::Phrase,
+            _ => false,
+        };
+        eligible && it.next().is_some_and(char::is_numeric)
+    }
+
+    fn abbreviation(&self) -> bool {
+        let token = self
+            .text
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "dr" | "mr"
+                | "ms"
+                | "mrs"
+                | "prof"
+                | "sr"
+                | "jr"
+                | "st"
+                | "vs"
+                | "etc"
+                | "jan"
+                | "feb"
+                | "mar"
+                | "apr"
+                | "jun"
+                | "jul"
+                | "aug"
+                | "sep"
+                | "sept"
+                | "oct"
+                | "nov"
+                | "dec"
+        ) || token
+            .split('.')
+            .all(|word| word.len() == 1 && word.as_bytes()[0].is_ascii_alphabetic())
+    }
+
     pub(super) fn push(&mut self, input: &str) -> Vec<String> {
         let mut chunks = Vec::new();
         for c in input.chars() {
+            // Look one scalar ahead across token boundaries. A numeric separator
+            // is ambiguous until the next digit (prices, dates, clocks).
+            if self.config.strategy != AggregationStrategy::Token
+                && !c.is_numeric()
+                && self.pending_numeric_boundary()
+            {
+                chunks.push(self.take());
+            }
             self.text.push(c);
             self.chars += 1;
             let sentence = matches!(c, '.' | '!' | '?' | '\n' | '。' | '！' | '？' | '।' | '؟');
@@ -73,7 +126,9 @@ impl TextBuffer {
                     sentence || matches!(c, ',' | ':' | ';' | '，' | '：' | '；' | '、' | '،')
                 }
             };
-            if boundary || self.chars >= self.config.max_chars.clamp(1, 4096) {
+            let split =
+                boundary && !self.pending_numeric_boundary() && !(c == '.' && self.abbreviation());
+            if split || self.chars >= self.config.max_chars.clamp(1, 4096) {
                 chunks.push(self.take());
             }
         }
@@ -87,6 +142,28 @@ impl TextBuffer {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+    #[test]
+    fn streaming_numbers_titles_dates_and_initials() {
+        let mut b = TextBuffer::new(Aggregation::default());
+        for s in [
+            "Dr.",
+            " Smith paid $1,",
+            "000.",
+            "35 on 12.03.",
+            "2026 at 10:",
+            "30 a.m. in the U.S.",
+            " today",
+        ] {
+            assert!(b.push(s).is_empty(), "premature flush at {s}");
+        }
+        assert_eq!(
+            b.push("!"),
+            ["Dr. Smith paid $1,000.35 on 12.03.2026 at 10:30 a.m. in the U.S. today!"]
+        );
+        assert!(b.push("Pay 12.").is_empty());
+        assert_eq!(b.push(" Next"), ["Pay 12."]);
+        assert_eq!(b.take(), " Next");
+    }
 
     #[test]
     fn phrase_chunks_preserve_unicode_whitespace_and_bound_long_tokens() {

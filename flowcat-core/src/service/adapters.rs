@@ -49,7 +49,7 @@ impl Recognition {
                 _ = cancel.cancelled() => (),
                 _ = async {
                     while let Some(event) = session.events.recv().await {
-                        link.push_down(event).await;
+                        if matches!(event,Frame::Error{..}) {link.push_up(event).await;} else {link.push_down(event).await;}
                     }
                     if let Err(e) = session.join().await {
                         link.push_error(format!("stt: {e}"), false).await;
@@ -299,7 +299,17 @@ impl<L: LlmService> LlmProcessor<L> {
         let mut cancelled = false;
         let err = match guard.run_llm(ctx).await {
             Ok(mut stream) => {
-                while let Some(f) = stream.next().await {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(mut f) = stream.next().await {
+                    // Some providers reuse synthetic tool ids on the next run.
+                    if let Frame::FunctionCallsStarted(calls) = &mut f {
+                        calls.retain(|c| {
+                            c.tool_call_id.is_empty() || seen.insert(c.tool_call_id.clone())
+                        });
+                        if calls.is_empty() {
+                            continue;
+                        }
+                    }
                     // Cooperative barge-in cancel: stop consuming (and pushing)
                     // as soon as the barge-in generation moves. Dropping the
                     // stream aborts the underlying request.
@@ -420,15 +430,15 @@ async fn feed_text(
             }
         };
         for chunk in chunks {
-            if chunk.trim().is_empty() {
-                continue;
-            }
+            let flush = !chunk.trim().is_empty();
             commands.send(TtsCommand::Text(chunk)).await?;
-            commands.send(TtsCommand::Flush).await?;
+            if flush {
+                commands.send(TtsCommand::Flush).await?;
+            }
         }
     }
     let tail = buffer.take();
-    if !tail.trim().is_empty() {
+    if !tail.is_empty() {
         commands.send(TtsCommand::Text(tail)).await?;
         commands.send(TtsCommand::Flush).await?;
     }
@@ -454,10 +464,11 @@ async fn synthesis_events(mut session: Session<TtsCommand>, link: &Link, generat
             other => push(other).await,
         }
     }
-    match session.join().await {
-        Ok(()) if started => push(Frame::TtsStopped { context_id: None }).await,
-        Ok(()) => (),
-        Err(e) => link.push_error(format!("tts: {e}"), false).await,
+    if let Err(e) = session.join().await {
+        link.push_error(format!("tts: {e}"), false).await;
+    }
+    if started {
+        push(Frame::TtsStopped { context_id: None }).await;
     }
 }
 
@@ -957,6 +968,34 @@ mod streaming_tests {
     }
 
     struct Synth;
+    #[tokio::test]
+    async fn streaming_failed_audio_closes_started_span() {
+        let (link, mut rx) = test_link();
+        let s = Session::spawn(1, |_, events| async move {
+            events
+                .send(Frame::TtsAudio {
+                    audio: Arc::new(AudioFrame::mono(vec![1], 8000)),
+                    context_id: None,
+                })
+                .await
+                .unwrap();
+            Err(crate::FlowcatError::Network("disconnect".into()))
+        });
+        let capture = async {
+            for name in ["TtsStarted", "OutputAudio", "TtsStopped"] {
+                assert_eq!(
+                    timeout(Duration::from_secs(1), rx.normal.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .frame
+                        .name(),
+                    name
+                );
+            }
+        };
+        tokio::join!(synthesis_events(s, &link, None), capture);
+    }
     #[tokio::test]
     async fn streaming_cancel_stalled_model_and_keep_new_turn() {
         struct Stalled(bool);

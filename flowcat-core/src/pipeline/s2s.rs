@@ -842,6 +842,8 @@ fn mcp_result_struct(content: &str) -> serde_json::Value {
 /// pushes [`ToolResult`]/[`Reprompt`] upstream to the realtime service. Holds the
 /// MCP-name set for the current node (the `mcp_names` branch set in call.rs).
 pub struct BrainProcessor<B: AgentBrain, Rl: ToolRelay> {
+    generation: Option<tokio::sync::watch::Receiver<u64>>,
+    relays: tokio::task::JoinSet<()>,
     brain: B,
     relay: Arc<Rl>,
     /// The current node's workflow-tool names (call.rs's `mcp_names`).
@@ -856,6 +858,14 @@ pub struct BrainProcessor<B: AgentBrain, Rl: ToolRelay> {
 }
 
 impl<B: AgentBrain, Rl: ToolRelay> BrainProcessor<B, Rl> {
+    pub(crate) fn with_generation(
+        mut self,
+        clock: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Self {
+        self.generation = clock;
+        self
+    }
+
     pub(crate) fn new(
         brain: B,
         relay: Arc<Rl>,
@@ -864,6 +874,8 @@ impl<B: AgentBrain, Rl: ToolRelay> BrainProcessor<B, Rl> {
         end_tx: tokio::sync::mpsc::UnboundedSender<Frame>,
     ) -> Self {
         Self {
+            generation: None,
+            relays: tokio::task::JoinSet::new(),
             brain,
             relay,
             mcp_names,
@@ -891,6 +903,17 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
         "Brain"
     }
 
+    async fn stop(&mut self, reason: StopReason) -> Result<()> {
+        if reason == StopReason::EndOfTask {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while self.relays.join_next().await.is_some() {}
+            })
+            .await;
+        }
+        self.relays.abort_all();
+        Ok(())
+    }
+
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         let Frame::Custom(c) = &env.frame else {
             link.push(env.meta, env.frame, env.direction).await;
@@ -899,6 +922,21 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
         let Some(tc) = c.as_any().downcast_ref::<ModelToolCall>() else {
             link.push(env.meta, env.frame, env.direction).await;
             return Ok(());
+        };
+        let generation = env.meta.generation();
+        if let (Some(clock), Some(id)) = (&self.generation, generation) {
+            if *clock.borrow() != id {
+                return Ok(());
+            }
+        }
+        let reply = move |frame: Frame| async move {
+            use crate::processor::frame::{Direction, FrameMeta};
+            link.push(
+                FrameMeta::tagged(&frame, generation),
+                frame,
+                Direction::Upstream,
+            )
+            .await;
         };
         let id = tc.id.clone();
         let name = tc.name.clone();
@@ -909,11 +947,41 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
             // A real tool call (not a transition) — tally for usage_metrics.tool_calls.
             self.state.lock().unwrap().tool_calls += 1;
             let node_id = self.brain.current_node_id();
+            // A dispatched action can outlive speech. On interruption let its
+            // result repair history without blocking the next assistant turn.
+            if let (Some(mut clock), Some(tag)) = (self.generation.clone(), generation) {
+                while self.relays.try_join_next().is_some() {}
+                if self.relays.len() >= 16 {
+                    return Err(FlowcatError::Session("too many pending tool calls".into()));
+                }
+                let relay = self.relay.clone();
+                let link = link.clone();
+                let mut work = Box::pin(async move {
+                    use crate::processor::frame::{Direction, FrameMeta};
+                    let content = relay.relay(&node_id, &name, &args).await;
+                    let result = Frame::Custom(Arc::new(ToolResult {
+                        id,
+                        result: mcp_result_struct(&content),
+                    }));
+                    link.push(
+                        FrameMeta::tagged(&result, Some(tag)),
+                        result,
+                        Direction::Upstream,
+                    )
+                    .await;
+                });
+                tokio::select! {
+                    biased;
+                    _=clock.wait_for(|g|*g!=tag)=>{self.relays.spawn(work);}
+                    _=&mut work=>{}
+                }
+                return Ok(());
+            }
             let content = self.relay.relay(&node_id, &name, &args).await;
             // Shape the MCP text result into the JSON object the model requires
             // (see `mcp_result_struct`): a bare string here is rejected by Gemini
             // Live with `1007 Invalid value at … response (Struct)`, killing the call.
-            link.push_up(Frame::Custom(Arc::new(ToolResult {
+            reply(Frame::Custom(Arc::new(ToolResult {
                 id,
                 result: mcp_result_struct(&content),
             })))
@@ -936,12 +1004,12 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
                 // slug `name`) so the stored/historical view matches the live rail
                 // (e.g. "Conversation", not "transition_0").
                 let node_name = self.brain.current_node_name();
-                link.push_up(Frame::Custom(Arc::new(Reprompt {
+                reply(Frame::Custom(Arc::new(Reprompt {
                     prompt: system_prompt,
                     tools,
                 })))
                 .await;
-                link.push_up(Frame::Custom(Arc::new(ToolResult {
+                reply(Frame::Custom(Arc::new(ToolResult {
                     id,
                     result: json!({ "status": "moved" }),
                 })))
@@ -953,7 +1021,7 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
                 self.state.lock().unwrap().transcript.push_bot(&marker);
             }
             BrainAction::Stay => {
-                link.push_up(Frame::Custom(Arc::new(ToolResult {
+                reply(Frame::Custom(Arc::new(ToolResult {
                     id,
                     result: json!({ "status": "stay" }),
                 })))
@@ -962,7 +1030,7 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
             BrainAction::End { disposition } => {
                 // Ack {ended}, set disposition, request End (the Source converts the
                 // upstream End to a downstream drain — call.rs breaks the loop here).
-                link.push_up(Frame::Custom(Arc::new(ToolResult {
+                reply(Frame::Custom(Arc::new(ToolResult {
                     id,
                     result: json!({ "status": "ended" }),
                 })))

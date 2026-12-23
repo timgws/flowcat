@@ -83,8 +83,31 @@ type CallbackUnit = Box<dyn Fn() + Send + Sync>;
 type CallbackReason = Box<dyn Fn(StopReason) + Send + Sync>;
 type CallbackError = Box<dyn Fn(&str, bool) + Send + Sync>;
 
+/// Per-call cancellation handle. Capture the generation when detecting an
+/// interruption. Repeated or late notifications for it are harmless.
+#[derive(Clone)]
+pub struct SpeechInterrupt(tokio::sync::watch::Sender<u64>);
+impl SpeechInterrupt {
+    pub(crate) fn new(tx: tokio::sync::watch::Sender<u64>) -> Self {
+        Self(tx)
+    }
+    pub fn generation(&self) -> u64 {
+        *self.0.borrow()
+    }
+    pub fn interrupt(&self, expected: u64) -> bool {
+        self.0.send_if_modified(|id| {
+            if *id != expected {
+                return false;
+            }
+            *id += 1;
+            true
+        })
+    }
+}
+
 /// One running pipeline's lifecycle handle.
 pub struct PipelineTask {
+    speech: Option<SpeechInterrupt>,
     topo: Option<Topology>,
     params: PipelineTaskParams,
     observers: Vec<Arc<dyn FrameObserver>>,
@@ -103,6 +126,16 @@ pub struct PipelineTask {
 }
 
 impl PipelineTask {
+    pub(crate) fn with_speech(mut self, tx: Option<tokio::sync::watch::Sender<u64>>) -> Self {
+        self.speech = tx.map(SpeechInterrupt::new);
+        self
+    }
+    /// A generation-aware interrupt handle for streaming speech pipelines.
+    /// Use this for delayed notifications instead of an untagged Interruption.
+    pub fn speech_interrupt(&self) -> Option<SpeechInterrupt> {
+        self.speech.clone()
+    }
+
     /// Build a task over `pipeline` with `params` and external `observers`.
     pub fn new(
         pipeline: super::Pipeline,
@@ -112,6 +145,7 @@ impl PipelineTask {
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         let idle_observer = Arc::new(IdleFrameObserver::new(params.idle_timeout_frames.clone()));
         Self {
+            speech: None,
             topo: Some(into_topology(Box::new(pipeline))),
             params,
             observers,
@@ -319,7 +353,18 @@ impl PipelineTask {
                 }
                 maybe = queue_rx.recv() => {
                     match maybe {
+                        Some(Frame::Interruption) if self.speech.is_some() => {
+                            // The legacy interruption drains all queued normal frames.
+                            // Streaming workers instead fence only the observed generation.
+                            if let Some(speech)=&self.speech {speech.interrupt(speech.generation());}
+                        }
                         Some(frame) => {
+                            if matches!(frame,Frame::Cancel{..}) {
+                                self.cancel.cancel();
+                                stop_reason=Some(StopReason::Cancelled);
+                                head.send(Envelope::new(frame,Direction::Downstream)).await;
+                                break;
+                            }
                             head.send(Envelope::new(frame, Direction::Downstream)).await;
                         }
                         None => {
@@ -336,9 +381,7 @@ impl PipelineTask {
                             for cb in &self.on_error {
                                 cb(&message, fatal);
                             }
-                            if fatal {
-                                head.send(Envelope::new(Frame::Cancel { reason: None }, Direction::Downstream)).await;
-                            }
+                            if fatal { self.cancel.cancel(); }
                         }
                         Some(f) if f.is_terminal() => {
                             stop_reason = Some(terminal_reason(&f));

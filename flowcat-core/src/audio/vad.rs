@@ -349,6 +349,7 @@ pub struct VadProcessor<V: VadAnalyzer> {
     /// dedicated reactor task woken here can flush playback immediately.
     /// Signalled with `notify_one`, so a barge-in raised while the reactor is
     /// still handling the previous one is stored rather than lost.
+    speech_generation: Option<tokio::sync::watch::Sender<u64>>,
     interrupt_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
@@ -367,7 +368,17 @@ impl<V: VadAnalyzer> VadProcessor<V> {
             interrupt_on_barge_in: true,
             interrupt_flag: None,
             interrupt_notify: None,
+            speech_generation: None,
         }
+    }
+
+    /// Duplex streaming cancels pending generation even before the first PCM.
+    pub(crate) fn with_speech_generation(
+        mut self,
+        tx: Option<tokio::sync::watch::Sender<u64>>,
+    ) -> Self {
+        self.speech_generation = tx;
+        self
     }
 
     /// Fire `notify` (out-of-band) on each barge-in detection.
@@ -404,11 +415,23 @@ impl<V: VadAnalyzer> VadProcessor<V> {
 
             // Rising edge: Quiet/Starting/Stopping -> Speaking.
             if is_speaking && !was_speaking {
+                // Notify before any observer, queue or transport await. One rising
+                // edge invalidates precisely the preceding generation.
+                if let Some(tx) = self
+                    .speech_generation
+                    .as_ref()
+                    .filter(|_| self.interrupt_on_barge_in)
+                {
+                    tx.send_modify(|id| *id += 1);
+                }
                 let secs = self.window_samples as f32 / self.sample_rate.max(1) as f32;
                 link.push_down(Frame::VadUserStartedSpeaking { start_secs: secs })
                     .await;
                 link.push_down(Frame::UserStartedSpeaking).await;
-                if self.bot_speaking && self.interrupt_on_barge_in {
+                if self.bot_speaking
+                    && self.interrupt_on_barge_in
+                    && self.speech_generation.is_none()
+                {
                     tracing::debug!("barge-in: user speech while bot speaking");
                     if let Some(flag) = &self.interrupt_flag {
                         flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -836,6 +859,41 @@ mod tests {
         out
     }
 
+    #[tokio::test]
+    async fn streaming_vad_cancels_before_first_audio_once() {
+        let vad = MockVad::with_params(
+            16000,
+            512,
+            VadParams {
+                confidence: 0.5,
+                start_secs: 0.032,
+                stop_secs: 0.032,
+                min_volume: 0.3,
+            },
+        );
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        let mut p = VadProcessor::new(vad, 512).with_speech_generation(Some(tx));
+        let (link, mut downstream, _up) = capture_link();
+        for _ in 0..3 {
+            p.process_frame(
+                Envelope::new(
+                    Frame::InputAudio(Arc::new(loud(512, 16000))),
+                    Direction::Downstream,
+                ),
+                &link,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(*rx.borrow(), 1);
+        assert_eq!(
+            drain(&mut downstream)
+                .iter()
+                .filter(|n| **n == "UserStartedSpeaking")
+                .count(),
+            1
+        );
+    }
     #[tokio::test]
     async fn vad_processor_broadcasts_interruption_during_bot_speech() {
         let vad = MockVad::with_params(
