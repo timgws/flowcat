@@ -21,6 +21,10 @@ pub mod deepgram;
 pub use deepgram::{DeepgramStt, DeepgramSttBuilder};
 
 // --- (D)istinct streaming-WS / REST STT clients (PROVIDERS.md §2) ---
+#[cfg(feature = "stt-fish")]
+pub mod fish;
+#[cfg(feature = "stt-fish")]
+pub use fish::FishStt;
 #[cfg(feature = "stt-assemblyai")]
 pub mod assemblyai;
 #[cfg(feature = "stt-assemblyai")]
