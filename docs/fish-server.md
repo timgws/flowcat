@@ -59,8 +59,9 @@ text to OpenAI. Provider charges may apply.
   Use headphones or acoustic echo cancellation.
 * With `turn_detection: manual`, local speech stops tell Fish when to finish
   each utterance. The server rejects this mode without duplex at call setup.
-  With `auto` or `vad`, Fish chooses turn boundaries and the local detector
-  still handles interruptions in duplex mode.
+  With `auto` or `vad` and streaming synthesis, Fish owns both turn boundaries
+  and interruption detection. In auto mode background sounds and short
+  acknowledgements alone do not trigger an interruption.
 
 See [Fish Audio streaming](fish-audio.md) for the remaining provider options.
 The TTS provider `fish` selects the separate HTTP connector.

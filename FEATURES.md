@@ -45,10 +45,11 @@ Nothing is on by default. Umbrellas: `stt-all`, `tts-all`, `llm-all`,
 > Gemini Live is the 7th realtime impl and lives in `flowcat-core`
 > (re-exported as `flowcat_core::GeminiLive`); it has no `flowcat-services` feature.
 
-### STT (20)
+### STT (21)
 
 | Feature | Tag | Transport |
 | --- | --- | --- |
+| `stt-fish` | (D) | [Fish realtime ASR](docs/fish-audio.md), binary MessagePack WS |
 | `stt-deepgram` | (D) | WS (ref impl) |
 | `stt-assemblyai` | (D) | WS |
 | `stt-gladia` | (D) | WS |
@@ -67,10 +68,11 @@ Nothing is on by default. Umbrellas: `stt-all`, `tts-all`, `llm-all`,
 | `stt-aws-transcribe` | (D) | SigV4 WS (`hmac`/`sha2`) |
 | `stt-whisper-local` | (D) | local (`whisper-rs`; **C build, needs `cmake`**) |
 
-### TTS (31)
+### TTS (32)
 
 | Feature | Tag | Transport |
 | --- | --- | --- |
+| `tts-fish-live` | (D) | [Fish Live](docs/fish-audio.md), binary MessagePack WS |
 | `tts-cartesia` | (D) | WS (ref impl) |
 | `tts-elevenlabs` / `tts-deepgram` / `tts-rime` / `tts-asyncai` / `tts-gradium` / `tts-soniox` / `tts-resemble` | (D) | WS |
 | `tts-openai` | (D) | HTTP base |

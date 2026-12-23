@@ -39,6 +39,8 @@ realtime-novasonic = ["dep:tokio", "dep:base64"]
 # stt — see PROVIDERS.md §2 for the (D)istinct-vs-(W)rapper triage.
 # Streaming-WS providers carry tokio-tungstenite; Whisper-HTTP/REST carry reqwest;
 # google/nvidia(riva) carry tonic (gRPC); whisper-local carries whisper-rs (C build).
+# Native Fish v1 binary WebSocket sessions. See docs/fish-audio.md.
+# The legacy HTTP tts-fish feature remains independently selectable.
 stt-fish = ["dep:tokio", "dep:tokio-tungstenite", "dep:rmp-serde", "dep:serde_bytes"]
 tts-fish-live = ["dep:tokio", "dep:tokio-tungstenite", "dep:rmp-serde", "dep:serde_bytes"]
 stt-deepgram      = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio"]  # (D) ref impl

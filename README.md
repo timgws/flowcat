@@ -274,13 +274,19 @@ dependencies:
 
 | Category | Count | Examples |
 | --- | --- | --- |
-| **STT** | 20 | Deepgram, AssemblyAI, Gladia, Cartesia, Azure, ElevenLabs, OpenAI/Whisper (+ Groq/Fal/xAI wrappers), Google/NVIDIA (gRPC), AWS Transcribe (SigV4), local Whisper |
-| **TTS** | 29 | Cartesia, ElevenLabs, Deepgram, Rime, OpenAI (+ Groq/xAI), Azure, Hume, MiniMax, Fish, LMNT, Kokoro/Piper/XTTS (local), Google/NVIDIA (gRPC), AWS Polly (SigV4) |
+| **STT** | 21 | Fish realtime, Deepgram, AssemblyAI, Gladia, Cartesia, Azure, ElevenLabs, OpenAI/Whisper (+ Groq/Fal/xAI wrappers), Google/NVIDIA (gRPC), AWS Transcribe (SigV4), local Whisper |
+| **TTS** | 32 | Cartesia, ElevenLabs, Deepgram, Rime, OpenAI (+ Groq/xAI), Azure, Hume, MiniMax, Fish (HTTP and Live), LMNT, Kokoro/Piper/XTTS (local), Google/NVIDIA (gRPC), AWS Polly (SigV4) |
 | **LLM** | 23 | OpenAI (+ ~18 OpenAI-compatible wrappers: Groq, Together, Fireworks, OpenRouter, DeepSeek, …), Anthropic, Google Gemini, AWS Bedrock (SigV4) |
 | **Realtime (S2S)** | 7 | Gemini Live (in core), OpenAI Realtime (+ Azure/Grok/Inworld), Ultravox, AWS Nova Sonic |
 | **Transports** | 5 | `str0m` WebRTC (+ Opus), WebSocket, Daily, LiveKit, local mic/speaker |
 | **Telephony serializers** | 9 | Twilio, Telnyx, Plivo, Exotel, Vonage, Genesys, Asterisk, Cloudonix, Vobiz + DTMF (RFC2833 + in-band Goertzel) |
 | **Observability** | 3 | OpenTelemetry, Sentry, Langfuse exporters |
+
+[Stream Fish Audio recognition and synthesis](docs/fish-audio.md) with
+`stt-fish` and `tts-fish-live`. The [OpenAI example](flowcat-services/examples/fish_cascade.rs)
+writes PCM as the model generates its reply. See the [server configuration](docs/fish-server.md)
+and [offline benchmark](docs/fish-benchmarks.md). The WebSocket clients have been
+tested against local fixtures. Live provider and carrier validation remain open.
 
 The full feature-flag matrix is in [`FEATURES.md`](FEATURES.md); how the distinct
 (D) clients and thin (W) wrappers relate is in

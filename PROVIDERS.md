@@ -92,6 +92,7 @@ Protocol families (cross-checked against pipecat base classes):
 
 | Provider | Tag | Family / protocol | Notes |
 |---|---|---|---|
+| fish | **(D)** | WS `/v1/asr/realtime` | [MessagePack, manual or provider endpoints](docs/fish-audio.md) |
 | deepgram | **(D) ✓done** | streaming WS `/v1/listen` | reference impl |
 | assemblyai | **(D)** | streaming WS v3 `wss://streaming.assemblyai.com/v3/ws` | own JSON schema |
 | gladia | **(D)** | streaming WS (init-then-stream session) | own schema |
@@ -161,7 +162,8 @@ Two big families + a long tail of HTTP-POST-audio providers:
 | inworld | **(D)** | Inworld HTTP |
 | minimax | **(D)** | MiniMax HTTP |
 | camb | **(D)** | Camb HTTP |
-| fish | **(D)** | Fish Audio (interruptible) |
+| fish | **(D)** | Fish Audio HTTP |
+| fish-live | **(D)** | [Duplex WS `/v1/tts/live`](docs/fish-audio.md), one session per reply |
 | lmnt | **(D)** | LMNT (interruptible) |
 | neuphonic | **(D)** | Neuphonic (interruptible) |
 | smallest | **(D)** | Smallest (interruptible) |

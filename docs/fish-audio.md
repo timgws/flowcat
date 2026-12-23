@@ -124,3 +124,62 @@ errors from the batch methods.
 
 Protocol references are [Fish realtime ASR](https://docs.fish.audio/api-reference/endpoint/websocket/asr-realtime)
 and [Fish Live TTS](https://docs.fish.audio/api-reference/endpoint/websocket/tts-live).
+
+## Interruption and transport integration
+
+Use the duplex builder for calls. With streaming synthesis and automatic
+recognition the recognizer emits turn edges. In manual mode the supplied VAD
+provides the edges. Use the actual carrier rate when constructing the analyzer.
+The call owns the recognition socket. Every assistant reply owns a new synthesis
+socket. A normal finish sends `stop`, which drains buffered text. Cancellation
+drops the old session, including its partial PCM sample, without waiting on a
+WebSocket write. Provider processing or billing after disconnect is unknown.
+
+For delayed events capture the generation **at detection time** on the call's
+own handle. A stale or duplicate event cannot advance the generation twice.
+
+```rust
+let interrupt = call.task.speech_interrupt().expect("streaming TTS");
+let interrupted = interrupt.generation();
+// Later, even if a different callback already cancelled this response.
+let accepted = interrupt.interrupt(interrupted);
+```
+
+An untagged `Frame::Interruption` queued at the head means interrupt the
+current generation when processed. Use the handle for asynchronous callbacks.
+In duplex streaming the generation change wakes readers and writers directly.
+The legacy runtime's whole-queue drain would also discard newer data, so this
+path filters tagged frames by generation. Generated text in history does not
+establish what a caller heard. Tool effects can outlive cancelled speech.
+Applications remain responsible for durable idempotency and authorization.
+
+Streaming transports must allow a pending `recv` to be cancelled when the writer
+needs the transport. A remote disconnect cancels streaming work. An explicit
+application `End` instead requests a graceful drain. To provide a physical
+playback guarantee, a queued transport must carry the response generation to
+the writer, atomically discard queued and partially encoded old samples, and
+check the generation again immediately before packet emission. A delayed clear
+must apply only through its captured generation. The generic sink waits for
+`send_clear` before admitting the next generation. Native SIP currently leaves
+its RTP queue intact. Already transmitted packets cannot be withdrawn.
+
+## Operational limits
+
+ASR sends the explicit model header, validates the session acknowledgment,
+sends keepalives while idle and bounds final drain time. The documented limits
+include a 30-second idle timeout, 60-second turns and a three-hour session.
+A reconnect would begin a new recognition session. On terminal failure the
+application should end or restart the call explicitly. No uncertain speech is
+replayed. An open ASR connection and active TTS can occupy two concurrent
+requests. HTTP 429 errors surface the numeric Retry-After interval when present.
+Usage metrics count submitted audio seconds and completed synthesis characters.
+They cannot determine the provider invoice.
+
+To run the optional billable smoke tests, explicitly set the Fish credentials
+described above and run each command separately. The first submits silence,
+the second a short synthetic sentence.
+
+```sh
+cargo test -p flowcat-services --features stt-fish --lib live_zero_pcm -- --ignored
+cargo test -p flowcat-services --features tts-fish-live --lib fish_live_smoke -- --ignored
+```
