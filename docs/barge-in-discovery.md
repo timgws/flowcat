@@ -95,19 +95,23 @@ on 2026-12-23, after the 1.19.0 release. Paths below are under
   Protected current work continues and protected queued work survives.
   In Rust, dropping a future requires cancellation-safe state and ownership
   of any children. Arbitrarily dropping an in-flight side effect is unsafe.
-- `services/tts_service.py:1628–1691` resets aggregation, filters and word
-  timing, preserves protected contexts and invokes provider cleanup. Providers
+- `services/tts_service.py:1628–1691` resets aggregation and filters,
+  preserves protected contexts and invokes provider cleanup. Word timing is
+  reset when the playing context is interruptible. Providers
   lacking context IDs need serialization or a separate session per response.
 - `transports/base_output.py:793–826,1024–1045` selectively drains queued
   frames and partial audio runs, retains the current writer, and avoids a
-  stopped edge while protected audio remains. Stopping resets the base
+  stopped edge while protected audio remains queued or partial. Stopping resets the base
   resampler. `transports/sip/transport.py:260–270,749–760,862–907` flushes the
   call buffer, but an in-flight writer can sleep for high water or retry a
-  remainder. The source itself discusses this window. A flush alone cannot
+  remainder. The SIP comment assumes sender cancellation, whereas the base
+  handler explicitly keeps the audio writer alive. SIP's separate call
+  resampler (lines 725, 790 and 883) is not reset by flush_tx. A flush alone cannot
   establish that the last obsolete send has finished.
 - `processors/aggregators/llm_response_universal.py:2513–2557` queues the
   interrupted turn boundary behind pending text and cancels obsolete context
-  pushes. Ordering improves context fidelity. Local packet progress still
+  pushes. `services/llm_service.py:1333–1336` distinguishes functions marked
+  for cancellation on interruption. Ordering improves context fidelity. Local packet progress still
   requires independent evidence, and neither proves what a caller heard.
 
 ## Baseline evidence
