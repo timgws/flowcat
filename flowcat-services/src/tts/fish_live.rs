@@ -40,6 +40,18 @@ pub struct FishLiveTts {
 }
 
 impl FishLiveTts {
+    /// Use an already upgraded socket (e.g. an in-memory protocol fixture).
+    /// The caller owns authentication and model selection during upgrade.
+    pub fn open_on<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+        &self,
+        socket: WebSocketStream<S>,
+    ) -> Result<Session<TtsCommand>> {
+        self.validate()?;
+        let config = self.clone();
+        Ok(Session::spawn(8, move |commands, events| {
+            run(socket, config, commands, events)
+        }))
+    }
     /// Defaults to s3-pro and 24 kHz mono.
     pub fn new(key: impl Into<String>, voice: impl Into<String>) -> Self {
         Self {
@@ -99,7 +111,10 @@ impl FishLiveTts {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.voice.trim().is_empty()
+        if !matches!(
+            self.model.as_str(),
+            "s3-pro" | "s3-pro-free" | "s2.1-pro" | "s2-pro" | "drama-3" | "s1"
+        ) || self.voice.trim().is_empty()
             || self.voice.len() > 256
             || !matches!(self.latency.as_str(), "low" | "normal" | "balanced")
             || self.chunk_length.is_some_and(|n| !(100..=300).contains(&n))
@@ -231,8 +246,12 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let read = async {
         let mut low = None;
         let mut first_audio = None;
+        let mut deadline = Instant::now() + wait;
         loop {
-            let bytes = match timeout(wait, source.next()).await.map_err(stalled)? {
+            let bytes = match tokio::time::timeout_at(deadline, source.next())
+                .await
+                .map_err(stalled)?
+            {
                 Some(Ok(Message::Binary(data))) => data,
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 _ => return Err(FlowcatError::Network("Fish closed before finish".into())),
@@ -241,6 +260,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 Response::Audio { audio } => {
                     if !audio.is_empty() {
                         first_audio.get_or_insert_with(Instant::now);
+                        deadline = Instant::now() + wait;
                     }
                     let mut pcm = Vec::with_capacity(audio.len().div_ceil(2));
                     for byte in audio {
@@ -284,7 +304,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(FlowcatError::Protocol("Fish finished before stop".into()))
         }
     };
-    let first_audio = read.await?;
+    let first_audio = timeout(wait, read).await.map_err(stalled)??;
     let close = Message::Close(Some(CloseFrame {
         code: CloseCode::Normal,
         reason: Default::default(),
@@ -319,6 +339,19 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     type Peer = WebSocketStream<DuplexStream>;
+    #[tokio::test(start_paused = true)]
+    async fn keepalives_do_not_extend_finish_deadline() {
+        let (ws, mut peer) = sockets().await;
+        let session = FishLiveTts::new("key", "voice").open_on(ws).unwrap();
+        session.commands.send(TtsCommand::Finish).await.unwrap();
+        packet(&mut peer).await;
+        packet(&mut peer).await;
+        tokio::time::advance(Duration::from_secs(21)).await;
+        peer.send(Message::Pong(Default::default())).await.unwrap();
+        tokio::task::yield_now().await;
+        let result = timeout(Duration::from_secs(11), session.join()).await;
+        assert!(matches!(result, Ok(Err(_))));
+    }
 
     #[test]
     fn rejects_nonbinary_audio() {
@@ -330,6 +363,10 @@ mod tests {
 
     #[test]
     fn validates_before_connecting() {
+        assert!(FishLiveTts::new("key", "voice")
+            .model("typo")
+            .open_stream()
+            .is_err());
         assert!(FishLiveTts::new("key", "  ").open_stream().is_err());
         let mut service = FishLiveTts::new("key", "voice").with_sample_rate(48000);
         assert!(FishLiveTts::new("key", "v")

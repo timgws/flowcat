@@ -223,9 +223,17 @@ hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 # WS-based provider live smokes (tokio-tungstenite + rustls 0.23) need a
 # process-wide CryptoProvider installed. In production the host binary installs
 # it; the smokes install it themselves. Library
 # consumers must likewise install one before opening a WS provider connection.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[[example]]
+name = "fish_bench"
+required-features = ["stt-fish", "tts-fish-live"]
+
+[[example]]
+name = "fish_cascade"
+required-features = ["stt-fish", "tts-fish-live", "llm-openai"]

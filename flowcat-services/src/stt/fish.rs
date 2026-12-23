@@ -346,7 +346,7 @@ async fn receive(
         match stream.next().await {
             Some(Ok(Message::Binary(bytes))) => {
                 let msg: Value = decode(&bytes)?;
-                if msg["type"] == "error" {
+                if msg["type"] == "error" && msg["recoverable"] != true {
                     let code = msg["code"].as_u64().unwrap_or_default();
                     return Err(protocol(&format!("provider error {code}")));
                 }
@@ -371,6 +371,14 @@ impl Turns {
             .as_str()
             .ok_or_else(|| protocol("missing event type"))?;
         match kind {
+            "error" => {
+                let code = msg["code"].as_u64().unwrap_or_default();
+                return Ok(vec![Frame::Error {
+                    message: format!("Fish ASR recoverable provider error {code}"),
+                    fatal: false,
+                    processor: Some("FishStt".into()),
+                }]);
+            }
             "draft" | "eager_end_of_turn" | "turn_resumed" | "committed" | "user_turn_taken"
             | "speech_start" => {}
             "session_started" => return Err(protocol("duplicate session_started")),
@@ -546,6 +554,35 @@ mod tests {
         SttCommand::Audio(Arc::new(AudioFrame::mono(samples, 16000)))
     }
 
+    #[tokio::test]
+    async fn recoverable_error_keeps_turns_alive() {
+        let (client, mut peer) = pair().await;
+        let mut session = FishStt::new("key")
+            .endpointing(Endpointing::Manual)
+            .open_on(client)
+            .unwrap();
+        read(&mut peer).await;
+        send(&mut peer, ready("manual")).await;
+        send(
+            &mut peer,
+            json!({"type":"error","recoverable":true,"code":500,"message":"private"}),
+        )
+        .await;
+        assert!(
+            matches!(session.events.recv().await,Some(Frame::Error{fatal:false,message,..}) if !message.contains("private"))
+        );
+        for i in 0..2 {
+            send(
+                &mut peer,
+                json!({"type":"committed","turn_index":i,"text":"yes"}),
+            )
+            .await;
+            assert!(matches!(
+                session.events.recv().await,
+                Some(Frame::Transcription { final_: true, .. })
+            ));
+        }
+    }
     #[tokio::test]
     async fn manual_session_sends_binary_pcm_then_drains_finals() {
         let stt = FishStt::new("key")

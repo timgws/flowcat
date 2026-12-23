@@ -98,6 +98,23 @@ impl ProviderSpec {
     }
 }
 
+#[cfg(any(feature = "stt-fish", feature = "tts-fish-live"))]
+fn option<T: std::str::FromStr>(
+    spec: &ProviderSpec,
+    name: &str,
+    default: T,
+) -> Result<T, FlowcatError> {
+    let Some(value) = spec.options.get(name) else {
+        return Ok(default);
+    };
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        _ => value.to_string(),
+    };
+    raw.parse()
+        .map_err(|_| FlowcatError::Session(format!("invalid Fish option {name}")))
+}
+
 /// "provider not built" error for an unknown / feature-disabled provider string.
 fn not_built(kind: &str, provider: &str) -> FlowcatError {
     FlowcatError::Session(format!(
@@ -148,6 +165,34 @@ pub fn cascaded(
 pub fn stt(spec: &ProviderSpec) -> Result<Box<dyn SttService>, FlowcatError> {
     let key = require_key("stt", spec)?;
     match spec.provider.to_ascii_lowercase().as_str() {
+        #[cfg(feature = "stt-fish")]
+        "fish" => {
+            use flowcat_core::service::Endpointing;
+            let mut c = crate::stt::FishStt::new(key);
+            if !spec.model.is_empty() {
+                c = c.model(&spec.model);
+            }
+            if !spec.opt("language").is_empty() {
+                c = c.language(spec.opt("language"));
+            }
+            c = match spec.opt("turn_detection").as_str() {
+                "manual" => c.endpointing(Endpointing::Manual),
+                "" | "auto" => c.eager(option(spec, "eager", true)?),
+                "vad" => c.vad(),
+                _ => return Err(FlowcatError::Session("invalid Fish turn_detection".into())),
+            };
+            if spec.options.contains_key("silence_timeout_ms") {
+                c = c.silence_timeout_ms(option(spec, "silence_timeout_ms", 5000)?);
+            }
+            Ok(Box::new(
+                c.drafts(option(spec, "drafts", true)?).sample_rate(option(
+                    spec,
+                    "sample_rate",
+                    16000,
+                )?),
+            ))
+        }
+
         #[cfg(feature = "stt-deepgram")]
         "deepgram" => {
             let mut b = crate::stt::DeepgramSttBuilder::new(key);
@@ -278,6 +323,45 @@ pub fn tts(spec: &ProviderSpec) -> Result<Box<dyn TtsService>, FlowcatError> {
     let key = require_key("tts", spec)?;
     let voice = spec.model.clone();
     match spec.provider.to_ascii_lowercase().as_str() {
+        #[cfg(feature = "tts-fish-live")]
+        "fish-live" => {
+            use flowcat_core::service::{Aggregation, AggregationStrategy};
+            let mut c = crate::tts::FishLiveTts::new(key, voice);
+            if !spec.opt("model").is_empty() {
+                c = c.model(spec.opt("model"));
+            }
+            if !spec.opt("latency").is_empty() {
+                c = c.with_latency(spec.opt("latency"));
+            }
+            let defaults = Aggregation::default();
+            let strategy = match spec.opt("aggregation").as_str() {
+                "token" => AggregationStrategy::Token,
+                "sentence" => AggregationStrategy::Sentence,
+                "" | "phrase" => AggregationStrategy::Phrase,
+                _ => return Err(FlowcatError::Session("invalid Fish aggregation".into())),
+            };
+            let aggregation = Aggregation {
+                strategy,
+                max_chars: option(spec, "max_chars", defaults.max_chars)?,
+                max_delay: std::time::Duration::from_millis(option(
+                    spec,
+                    "max_delay_ms",
+                    defaults.max_delay.as_millis() as u64,
+                )?),
+            };
+            if aggregation.max_delay > std::time::Duration::from_secs(60)
+                || !(1..=4096).contains(&aggregation.max_chars)
+            {
+                return Err(FlowcatError::Session("invalid aggregation bounds".into()));
+            }
+            Ok(Box::new(
+                c.with_sample_rate(option(spec, "sample_rate", 24000)?)
+                    .with_prosody(option(spec, "speed", 1.0)?, option(spec, "volume", 0.0)?)
+                    .with_chunk_length(option(spec, "chunk_length", 300)?)
+                    .with_aggregation(aggregation),
+            ))
+        }
+
         #[cfg(feature = "tts-cartesia")]
         "cartesia" => Ok(Box::new(crate::tts::CartesiaTts::new(key, voice))),
         #[cfg(feature = "tts-elevenlabs")]
@@ -785,5 +869,28 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("no key configured"), "got: {err}");
+    }
+}
+
+#[cfg(all(test, feature = "stt-fish", feature = "tts-fish-live"))]
+mod fish_tests {
+    use super::*;
+    #[test]
+    fn fish_selection_preserves_streaming() {
+        let input = ProviderSpec::new("fish")
+            .with_key("dummy")
+            .with_option("turn_detection", "manual");
+        assert_eq!(
+            stt(&input).unwrap().streaming_mode(),
+            Some(flowcat_core::service::Endpointing::Manual)
+        );
+        let output = ProviderSpec::new("fish-live")
+            .with_key("dummy")
+            .with_model("v")
+            .with_option("sample_rate", "8000");
+        let service = tts(&output).unwrap();
+        assert!(service.aggregation().is_some());
+        assert_eq!(service.sample_rate(), 8000);
+        assert!(tts(&output.with_option("sample_rate", "bad")).is_err());
     }
 }
