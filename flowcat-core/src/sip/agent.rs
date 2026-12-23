@@ -1196,6 +1196,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn event_tx_bidirectional_keys_stay_on_their_own_calls() {
+        use crate::KeypadEntry::{One, Pound, Star, Two};
+        async fn check(outgoing: [crate::KeypadEntry; 3], reply: crate::KeypadEntry) {
+            let (caller, callee, mut a, mut b) = establish_loopback_call(true, true).await;
+            let mut input_a = a.take_keypad().unwrap();
+            let mut input_b = b.take_keypad().unwrap();
+            let tx_a = a.keypad_sender().unwrap();
+            let tx_b = b.keypad_sender().unwrap();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::try_join!(tx_a.send_keys(&outgoing), tx_b.send_key(reply)).unwrap();
+                assert_eq!(input_a.recv().await.unwrap(), Some(reply));
+                for key in outgoing {
+                    assert_eq!(input_b.recv().await.unwrap(), Some(key));
+                }
+                for input in [&mut input_a, &mut input_b] {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), input.recv())
+                            .await
+                            .is_err()
+                    );
+                }
+            })
+            .await
+            .unwrap();
+            drop((a, b));
+            caller.shutdown().await;
+            callee.shutdown().await;
+        }
+        tokio::join!(
+            check([One, One, Pound], Star),
+            check([Two, Two, Star], Pound)
+        );
+    }
+
     /// Drain `recv` past `StreamStart` and any (comfort-silence) audio until the
     /// leg ends, asserting the terminal event is `Stop`.
     async fn recv_until_stop(tr: &mut SipTransport) {

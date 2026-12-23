@@ -78,6 +78,7 @@ const OUTBOUND_CHAN_DEPTH: usize = 64;
 /// session parameters. See the module docs for the task/channel layout.
 pub struct SipTransport {
     keypad: Option<KeypadReceiver>,
+    sender: Option<events::KeypadSender>,
     events: Option<EventMaps>,
     /// Carrier-side Call-ID, surfaced once as [`MediaIn::StreamStart`].
     call_id: String,
@@ -123,6 +124,11 @@ impl SipTransport {
         self.keypad.take()
     }
 
+    /// Clone before transferring the call into a pipeline.
+    pub fn keypad_sender(&self) -> Option<events::KeypadSender> {
+        self.sender.clone()
+    }
+
     /// Negotiated telephone event formats, if both peers agreed to them.
     pub fn event_maps(&self) -> Option<EventMaps> {
         self.events
@@ -141,6 +147,13 @@ impl SipTransport {
         let (inbound_tx, inbound_rx) = mpsc::channel::<AudioChunk>(INBOUND_CHAN_DEPTH);
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<i16>>(OUTBOUND_CHAN_DEPTH);
 
+        let events = events.filter(|maps| {
+            [maps.send, maps.receive]
+                .iter()
+                .all(|e| (96..=127).contains(&e.pt) && e.allowed & 0xfff != 0)
+        });
+        let (commands, key_rx) = mpsc::channel(4);
+        let sender = events.map(|m| events::KeypadSender::new(m.send, commands, hangup.clone()));
         let (sink, keypad) = match events {
             Some(maps) => {
                 let (sink, keys) = events::channel(maps.receive, hangup.clone());
@@ -156,10 +169,18 @@ impl SipTransport {
             sink,
             hangup.clone(),
         ));
-        let tx_task = tokio::spawn(tx_loop(socket, peer, codec, outbound_rx, hangup.clone()));
+        let tx_task = tokio::spawn(tx_loop(
+            socket,
+            peer,
+            codec,
+            outbound_rx,
+            key_rx,
+            hangup.clone(),
+        ));
 
         Self {
             keypad,
+            sender,
             events,
             call_id,
             started: false,
@@ -183,6 +204,13 @@ impl Drop for SipTransport {
 
 #[async_trait]
 impl MediaTransport for SipTransport {
+    fn keypad_output(&self) -> events::KeypadOutput {
+        self.sender.clone().map_or(
+            events::KeypadOutput::Unavailable,
+            events::KeypadOutput::Ready,
+        )
+    }
+
     async fn recv(&mut self) -> Option<MediaIn> {
         // Emit StreamStart exactly once, before any audio.
         if !self.started {
@@ -368,6 +396,38 @@ async fn rx_loop(
     }
 }
 
+/// Share sequence numbers and SSRC with speech. A 100 ms tone is followed
+/// by 80 ms of silence, including two retransmissions of the terminal report.
+/// The caller already consumed the first tick. No audio is sent during the gap.
+async fn transmit_keys(
+    command: events::KeySequence,
+    sender: &mut RtpSender,
+    ticker: &mut tokio::time::Interval,
+    socket: &UdpSocket,
+    peer: SocketAddr,
+) -> std::io::Result<()> {
+    use super::rfc4733::{encode_event, DtmfSymbol};
+    for (i, key) in command.keys.into_iter().enumerate() {
+        if command.done.is_closed() {
+            break;
+        }
+        let symbol = DtmfSymbol::from_keypad_entry(key);
+        for tick in 0..9 {
+            if tick != 0 || i != 0 {
+                ticker.tick().await;
+            }
+            if tick < 7 {
+                let payload = encode_event(symbol, tick >= 4, 10, 160 * (tick + 1).min(5));
+                let packet = sender.packetize_event(command.pt, tick == 0, &payload);
+                socket.send_to(&packet, peer).await?;
+            }
+        }
+        sender.advance_clock(9 * 160);
+    }
+    let _ = command.done.send(());
+    Ok(())
+}
+
 /// TX pump: drain PCM from `send_audio`, slice into 160-sample (20 ms) frames,
 /// and emit one RTP packet every 20 ms. Ends on hangup or when the channel closes.
 async fn tx_loop(
@@ -375,6 +435,7 @@ async fn tx_loop(
     peer: SocketAddr,
     codec: G711Codec,
     mut outbound_rx: mpsc::Receiver<Vec<i16>>,
+    mut key_rx: mpsc::Receiver<events::Command>,
     hangup: CancellationToken,
 ) {
     let mut sender = RtpSender::new(codec.payload_type());
@@ -408,6 +469,7 @@ async fn tx_loop(
     }
 
     let mut channel_open = true;
+    let mut draining = None;
 
     loop {
         tokio::select! {
@@ -423,6 +485,25 @@ async fn tx_loop(
 
             // Cadence tick: send exactly one frame if we have a full one buffered.
             _ = ticker.tick() => {
+                if draining.is_none() {
+                    match key_rx.try_recv() {
+                        Ok(events::Command::Drain(ack)) => draining = Some(ack),
+                        Ok(events::Command::Send(command)) => {
+                            tokio::select! {
+                                biased;
+                                _ = hangup.cancelled() => return,
+                                result = transmit_keys(command, &mut sender, &mut ticker, &socket, peer) => {
+                                    if result.is_err() { return; }
+                                }
+                            }
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if pending.len() < FRAME_SAMPLES && outbound_rx.is_empty() {
+                    if let Some(ack) = draining.take() {let _ = ack.send(());}
+                }
                 if pending.len() >= FRAME_SAMPLES {
                     let frame: Vec<i16> = pending.drain(..FRAME_SAMPLES).collect();
                     let payload = encode_g711(codec, &frame);
@@ -436,6 +517,8 @@ async fn tx_loop(
                     // intentionally drop a sub-frame remainder rather than pad it —
                     // <20 ms of trailing audio at end-of-call is inaudible.)
                     break;
+                } else if !key_rx.is_closed() {
+                    sender.advance_clock(FRAME_SAMPLES as u32);
                 }
             }
         }
@@ -587,6 +670,112 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn event_tx_wire_sequence_and_speech_resume() {
+        for codec in [G711Codec::Pcmu, G711Codec::Pcma] {
+            let (sock, _, peer, remote) = socket_pair().await;
+            let mut tr = SipTransport::start_with_events(
+                sock,
+                remote,
+                codec,
+                "test".into(),
+                CancellationToken::new(),
+                Some(maps()),
+            );
+            let sender = tr.keypad_sender().unwrap();
+            assert!(sender
+                .send_keys(&[One, crate::KeypadEntry::Two])
+                .await
+                .is_err());
+            let sending = tokio::spawn(async move { sender.send_keys(&[One, One, Pound]).await });
+            let mut raw = [0u8; 512];
+            let mut prev = None;
+            let mut ssrc = None;
+            let mut base = 0u32;
+            let mut first = None;
+            for i in 0..(PREROLL_FRAMES + 21) {
+                let len =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), peer.recv(&mut raw))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let seq = u16::from_be_bytes(raw[2..4].try_into().unwrap());
+                let ts = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+                let source = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+                assert_eq!(raw[0], 128);
+                assert_eq!(*ssrc.get_or_insert(source), source);
+                if let Some(last) = prev.replace(seq) {
+                    assert_eq!(seq, last.wrapping_add(1));
+                }
+                if i < PREROLL_FRAMES {
+                    assert_eq!(raw[1], codec.payload_type());
+                    base = ts.wrapping_add(160);
+                    continue;
+                }
+                let n = i - PREROLL_FRAMES;
+                let tick = n % 7;
+                if n == 0 {
+                    first = Some(tokio::time::Instant::now());
+                    tr.send_audio(AudioChunk::new(vec![500; 160], 8000))
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(len, 16);
+                assert_eq!(raw[1], 110 | if tick == 0 { 128 } else { 0 });
+                assert_eq!(ts, base.wrapping_add((n / 7) as u32 * 1440));
+                assert_eq!(raw[12], [1, 1, 11][n / 7]);
+                assert_eq!(raw[13], if tick >= 4 { 138 } else { 10 });
+                assert_eq!(
+                    u16::from_be_bytes([raw[14], raw[15]]),
+                    [160, 320, 480, 640, 800, 800, 800][tick]
+                );
+            }
+            sending.await.unwrap().unwrap();
+            let len = tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv(&mut raw))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(len, 172);
+            assert_eq!(raw[1], codec.payload_type());
+            assert_eq!(
+                u32::from_be_bytes(raw[4..8].try_into().unwrap()),
+                base.wrapping_add(4320)
+            );
+            assert!(first.unwrap().elapsed() >= std::time::Duration::from_millis(400));
+        }
+    }
+
+    #[tokio::test]
+    async fn event_tx_requires_negotiation_and_stops_on_hangup() {
+        let (sock, _, _peer, remote) = socket_pair().await;
+        let tr = SipTransport::start(
+            sock,
+            remote,
+            G711Codec::Pcmu,
+            "voice".into(),
+            CancellationToken::new(),
+        );
+        assert!(tr.keypad_sender().is_none());
+        assert!(matches!(
+            events::PendingKeys::default().enqueue(tr.keypad_output(), &[One]),
+            Err(FlowcatError::Protocol(_))
+        ));
+        let (sock, _, _other, remote) = socket_pair().await;
+        let stop = CancellationToken::new();
+        let tr = SipTransport::start_with_events(
+            sock,
+            remote,
+            G711Codec::Pcmu,
+            "test".into(),
+            stop.clone(),
+            Some(maps()),
+        );
+        let sender = tr.keypad_sender().unwrap();
+        let task = tokio::spawn(async move { sender.send_key(One).await });
+        tokio::task::yield_now().await;
+        stop.cancel();
+        assert!(task.await.unwrap().is_err());
+    }
     /// A fed RTP stream → `recv` yields StreamStart then decoded Audio @ 8000.
     #[tokio::test]
     async fn fed_rtp_packets_surface_as_audio_after_streamstart() {

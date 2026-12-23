@@ -20,7 +20,7 @@
 pub mod agent;
 pub mod events;
 pub mod rfc4733;
-pub use events::KeypadReceiver;
+pub use events::{KeypadOutput, KeypadReceiver, KeypadSender};
 pub mod rtp;
 pub mod sdp;
 pub mod transport;

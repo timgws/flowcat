@@ -355,22 +355,29 @@ impl FrameProcessor for TransportInput {
 /// the processor split needs both a reader and a writer task, so the one transport
 /// object is shared here. `recv` mostly awaits new media, releasing the lock so a
 /// concurrent `send_audio` is never starved.
-pub(crate) struct SharedTransport<T: MediaTransport>(Arc<tokio::sync::Mutex<T>>);
+pub(crate) struct SharedTransport<T: MediaTransport>(
+    Arc<tokio::sync::Mutex<T>>,
+    crate::sip::KeypadOutput,
+);
 
 impl<T: MediaTransport> Clone for SharedTransport<T> {
     fn clone(&self) -> Self {
-        SharedTransport(self.0.clone())
+        SharedTransport(self.0.clone(), self.1.clone())
     }
 }
 
 impl<T: MediaTransport> SharedTransport<T> {
     pub(crate) fn new(t: T) -> Self {
-        SharedTransport(Arc::new(tokio::sync::Mutex::new(t)))
+        let keypad = t.keypad_output();
+        SharedTransport(Arc::new(tokio::sync::Mutex::new(t)), keypad)
     }
 }
 
 #[async_trait]
 impl<T: MediaTransport> MediaTransport for SharedTransport<T> {
+    fn keypad_output(&self) -> crate::sip::KeypadOutput {
+        self.1.clone()
+    }
     async fn recv(&mut self) -> Option<MediaIn> {
         self.0.lock().await.recv().await
     }
@@ -1019,6 +1026,7 @@ pub(super) fn advance_playout(
 /// shared recorder (call.rs records the bot chunk at 24k before the resample).
 pub struct TransportOutput<T: MediaTransport> {
     /// The carrier transport (shared so the lazily-spawned… not needed — held here).
+    pending_keys: crate::sip::events::PendingKeys,
     transport: T,
     /// 24k→carrier resampler (one per call, preserves filter state — mirrors
     /// `call.rs`'s long-lived `out_resampler`).
@@ -1037,6 +1045,7 @@ impl<T: MediaTransport> TransportOutput<T> {
     fn new(transport: T, carrier_rate: u32, state: SharedState) -> Self {
         Self {
             transport,
+            pending_keys: Default::default(),
             out_resampler: None,
             carrier_rate,
             bot_audio_until: None,
@@ -1068,8 +1077,31 @@ impl<T: MediaTransport + 'static> FrameProcessor for TransportOutput<T> {
         Ok(())
     }
 
+    async fn stop(&mut self, reason: crate::StopReason) -> Result<()> {
+        if matches!(reason, crate::StopReason::EndOfTask) {
+            if let Err(error) = self
+                .pending_keys
+                .finish(self.transport.keypad_output(), MAX_PLAYOUT_DRAIN)
+                .await
+            {
+                self.state.lock().unwrap().record_error(error);
+            }
+        } else {
+            self.pending_keys = Default::default();
+        }
+        Ok(())
+    }
+
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         match &env.frame {
+            Frame::OutputDtmf(keys) if env.direction == crate::Direction::Downstream => {
+                let output = self.transport.keypad_output();
+                if matches!(output, crate::sip::KeypadOutput::PassThrough) {
+                    link.push(env.meta, env.frame, env.direction).await;
+                } else if let Err(error) = self.pending_keys.enqueue(output, keys) {
+                    self.state.lock().unwrap().record_error(error);
+                }
+            }
             // Bot audio out (call.rs's RealtimeEvent::AudioOut arm): record at 24k,
             // resample 24k→carrier, send to the carrier.
             Frame::OutputAudio(audio) | Frame::TtsAudio { audio, .. } => {
@@ -1854,6 +1886,63 @@ mod tests {
             ],
             "expected two growing interim lines then one final, got {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn event_tx_output_frame_reaches_shared_sip_transport() {
+        use crate::sip::{EventFormat, EventMaps, G711Codec, SipTransport};
+        use tokio::net::UdpSocket;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let format = EventFormat {
+            pt: 110,
+            allowed: 0xfff,
+        };
+        let tr = SipTransport::start_with_events(
+            socket,
+            peer.local_addr().unwrap(),
+            G711Codec::Pcmu,
+            "test".into(),
+            tokio_util::sync::CancellationToken::new(),
+            Some(EventMaps {
+                send: format,
+                receive: format,
+            }),
+        );
+        let state: SharedState = Arc::new(Mutex::new(LiveState::new(CARRIER_RATE)));
+        let sink = TransportOutput::new(SharedTransport::new(tr), CARRIER_RATE, state);
+        let task = PipelineTask::new(
+            Pipeline::new(vec![Box::new(sink)]),
+            PipelineTaskParams::default(),
+            vec![],
+        );
+        task.queue_frame(Frame::OutputAudio(Arc::new(AudioFrame::mono(
+            vec![1000; 4800],
+            GEMINI_OUTPUT_RATE,
+        ))))
+        .await;
+        task.queue_frame(Frame::OutputDtmf(vec![crate::KeypadEntry::Pound]))
+            .await;
+        task.stop_when_done().await;
+        tokio::time::timeout(Duration::from_secs(4), task.run())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut raw = [0; 512];
+        let mut ends = 0;
+        let mut after_keys = 0;
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(100), peer.recv(&mut raw)).await
+        {
+            if ends == 3 && n == 172 {
+                after_keys += 1;
+            }
+            if n == 16 && raw[1] == 110 && raw[12] == 11 && raw[13] & 128 != 0 {
+                ends += 1;
+            }
+        }
+        assert_eq!(ends, 3);
+        assert!(after_keys >= 5);
     }
 
     /// A carrier that records how many times playback was flushed.

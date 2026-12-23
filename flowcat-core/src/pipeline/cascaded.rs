@@ -1167,6 +1167,7 @@ impl FrameProcessor for CascadedToolBridge {
 /// **same** shared [`LiveState`] the reused [`RecorderProcessor`]/[`FinalizeProcessor`]
 /// read.
 struct CascadedTransportOutput<T: MediaTransport> {
+    pending_keys: crate::sip::events::PendingKeys,
     transport: T,
     out_resampler: Option<Resampler>,
     tts_rate: u32,
@@ -1194,6 +1195,7 @@ impl<T: MediaTransport> CascadedTransportOutput<T> {
     ) -> Self {
         Self {
             transport,
+            pending_keys: Default::default(),
             out_resampler: None,
             tts_rate,
             carrier_rate,
@@ -1260,8 +1262,31 @@ impl<T: MediaTransport + 'static> FrameProcessor for CascadedTransportOutput<T> 
         Ok(())
     }
 
+    async fn stop(&mut self, reason: crate::StopReason) -> Result<()> {
+        if matches!(reason, crate::StopReason::EndOfTask) {
+            if let Err(error) = self
+                .pending_keys
+                .finish(self.transport.keypad_output(), MAX_PLAYOUT_DRAIN)
+                .await
+            {
+                self.state.lock().unwrap().record_error(error);
+            }
+        } else {
+            self.pending_keys = Default::default();
+        }
+        Ok(())
+    }
+
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         match &env.frame {
+            Frame::OutputDtmf(keys) if env.direction == crate::Direction::Downstream => {
+                let output = self.transport.keypad_output();
+                if matches!(output, crate::sip::KeypadOutput::PassThrough) {
+                    link.push(env.meta, env.frame, env.direction).await;
+                } else if let Err(error) = self.pending_keys.enqueue(output, keys) {
+                    self.state.lock().unwrap().record_error(error);
+                }
+            }
             // Bot audio out (the TtsProcessor maps TtsAudio → OutputAudio): record at
             // the TTS rate, resample TTS-rate→carrier, send to the carrier.
             Frame::OutputAudio(audio) | Frame::TtsAudio { audio, .. } => {

@@ -23,11 +23,11 @@
 //! +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 //! ```
 //!
-//! We always emit V=2, P=0, X=0, CC=0, M=0 (no CSRCs, no extensions, no marker
-//! bit — telephony G.711 has no use for them). On receive we parse the same
+//! We emit V=2, P=0, X=0, CC=0 and mark the first report of each telephone
+//! event. On receive we strip padding and parse the same
 //! fields, **skip** any CSRC list (CC>0) and a header extension (X=1) if a peer
 //! sends them, and hand back the payload. Sequence increments by 1 per packet;
-//! timestamp increments by the sample count (160 for a 20 ms G.711 frame, since
+//! speech timestamps increment by the sample count (160 for a 20 ms G.711 frame, since
 //! the G.711 clock rate is 8000 Hz and one byte == one sample).
 
 /// RTP version 2 (the only version RFC 3550 defines / we speak).
@@ -128,11 +128,26 @@ impl RtpSender {
     ///
     /// Returns the full datagram (header + payload) ready for `UdpSocket::send`.
     pub fn packetize(&mut self, payload: &[u8]) -> Vec<u8> {
+        let packet = self.build_packet(self.payload_type, false, payload);
+        self.advance_clock(payload.len() as u32);
+        packet
+    }
+
+    pub(super) fn advance_clock(&mut self, ticks: u32) {
+        self.timestamp = self.timestamp.wrapping_add(ticks);
+    }
+
+    /// Event reports share one onset timestamp, regardless of payload length.
+    pub(super) fn packetize_event(&mut self, pt: u8, marker: bool, payload: &[u8; 4]) -> Vec<u8> {
+        self.build_packet(pt, marker, payload)
+    }
+
+    fn build_packet(&mut self, pt: u8, marker: bool, payload: &[u8]) -> Vec<u8> {
         let mut pkt = Vec::with_capacity(RTP_HEADER_LEN + payload.len());
         // Byte 0: V(2) P(1) X(1) CC(4) — V=2, everything else 0.
         pkt.push(RTP_VERSION << 6);
-        // Byte 1: M(1) PT(7) — marker 0, payload type in low 7 bits.
-        pkt.push(self.payload_type & 0x7f);
+        // Byte 1: M(1) PT(7) — marker on event onset, payload type in low 7 bits.
+        pkt.push((pt & 0x7f) | (u8::from(marker) << 7));
         // Bytes 2..4: sequence number (big-endian).
         pkt.extend_from_slice(&self.seq.to_be_bytes());
         // Bytes 4..8: timestamp (big-endian).
@@ -141,10 +156,7 @@ impl RtpSender {
         pkt.extend_from_slice(&self.ssrc.to_be_bytes());
         pkt.extend_from_slice(payload);
 
-        // Advance for the next packet. G.711 clock == sample rate, and one G.711
-        // byte == one sample, so the timestamp step is exactly the payload len.
         self.seq = self.seq.wrapping_add(1);
-        self.timestamp = self.timestamp.wrapping_add(payload.len() as u32);
         pkt
     }
 }
@@ -355,6 +367,23 @@ mod tests {
     }
 
     // ---- packetize / depacketize round-trip -------------------------------
+
+    #[test]
+    fn event_tx_sequence_and_clock_wrap_independently() {
+        let mut tx = RtpSender::with_seeds(8, 7, u16::MAX, u32::MAX - 159);
+        for (seq, first) in [(u16::MAX, true), (0, false)] {
+            let packet = depacketize(&tx.packetize_event(110, first, &[1, 10, 0, 160])).unwrap();
+            assert_eq!(packet.seq, seq);
+            assert_eq!(packet.timestamp, u32::MAX - 159);
+            assert_eq!(packet.marker, first);
+        }
+        tx.advance_clock(1440);
+        let speech = depacketize(&tx.packetize(&[213; 160])).unwrap();
+        assert_eq!(
+            (speech.seq, speech.timestamp, speech.payload_type),
+            (1, 1280, 8)
+        );
+    }
 
     #[test]
     fn packetize_writes_a_well_formed_12_byte_header() {

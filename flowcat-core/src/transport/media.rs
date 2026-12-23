@@ -46,6 +46,11 @@ pub enum MediaIn {
 /// inbound audio arrives at and outbound audio must be supplied at.
 #[async_trait]
 pub trait MediaTransport: Send {
+    /// Optional negotiated keypad control, independent of the audio receive lock.
+    fn keypad_output(&self) -> crate::sip::KeypadOutput {
+        crate::sip::KeypadOutput::PassThrough
+    }
+
     /// Next inbound event: the call started, a chunk of caller audio (at
     /// [`carrier_rate`](MediaTransport::carrier_rate)), or the call ended.
     /// `None` once the transport is closed/exhausted.

@@ -95,3 +95,47 @@ flows through `sip/inbound-resolve` (service-authed, identity from the DID route
 INVITE body); the outbound originate endpoint must authenticate (run token / service auth) and
 validate `to_number` (E.164). RTP from an unexpected source addr should be dropped (symmetric
 RTP). No new secret crosses the wire to the model/caller.
+
+## Native SIP keypad input and output
+
+Use `SipAgent::originate_with_events` or `InboundInvite::answer_with_events`
+to opt into RFC 4733 telephone events. The original methods keep voice-only
+signalling. Check `event_maps()` after negotiation. If the peer declined events,
+speech still works and both keypad handles are absent.
+
+Take the input stream once, before handing the transport to a pipeline.
+The output handle can be cloned for the same call.
+
+```rust
+use flowcat_core::{KeypadEntry, SipTransport};
+
+async fn keypad_example(mut call: SipTransport) -> Result<(), flowcat_core::error::FlowcatError> {
+    if let (Some(mut input), Some(output)) = (call.take_keypad(), call.keypad_sender()) {
+        output.send_key(KeypadEntry::One).await?;
+        if let Some(_key) = input.recv().await? {
+            // Pass the key directly to the call's input handler.
+        }
+    }
+    Ok(())
+}
+```
+
+- Input stays off the audio and frame pipelines. A completed press is identified
+  by source, start timestamp and code within one call. The receiver remembers
+  the last 64 completed presses. A missing end produces no digit. Overflow of
+  the 32-key queue invalidates the input stream. Discard any partial entry.
+  With events enabled, a full audio queue drops incoming speech frames to
+  keep the UDP reader responsive to keys.
+- Use `send_keys` for a sequence of 1–32 keys. It validates all keys before
+  enqueueing. The sender allows four waiting sequences and sends one at a time.
+  A 100 ms tone and 80 ms gap occupy nine 20 ms slots. Speech resumes afterward.
+  A successful result confirms local transmission only. On failure the peer
+  might have received some or all of a sequence. Do not retry automatically.
+- Downstream `Frame::OutputDtmf` uses the same sender in the realtime and
+  cascaded pipelines. Use the direct handle for sensitive output because
+  general frame observers can see outgoing frames. Plain RTP provides no
+  confidentiality or authentication. Applications own authorization, input
+  windows, verification, timeouts and recording policy.
+- Run `cargo test --locked -p flowcat-core event_` and
+  `cargo test --locked -p flowcat-telephony dtmf` with localhost UDP available.
+  The fixtures use synthetic traffic and require no trunk or provider keys.
