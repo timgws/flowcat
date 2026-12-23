@@ -12,7 +12,7 @@
 //! [`run_call`] is the standalone-server default: it resolves provider **API keys
 //! from the environment** (never the config file or a per-call payload) via
 //! [`env_spec_resolver`] — `<PROVIDER>_API_KEY`, then `FLOWCAT_<PROVIDER>_API_KEY`,
-//! plus the well-known `GOOGLE_API_KEY` for the Gemini family.
+//! plus `GOOGLE_API_KEY` for Gemini and a `FISH_API_KEY` fallback for Fish Live.
 //!
 //! A platform with its **own** secret store / per-call provider selection calls
 //! [`run_call_with`] instead and supplies a [`SpecResolver`] — a
@@ -65,6 +65,9 @@ pub fn key_env_var_names(provider: &str) -> Vec<String> {
     }
     names.push(format!("{upper}_API_KEY"));
     names.push(format!("FLOWCAT_{upper}_API_KEY"));
+    if p == "fish-live" {
+        names.push("FISH_API_KEY".into());
+    }
     names
 }
 
@@ -185,6 +188,7 @@ fn parse_summarizer_spec(raw: &str) -> Option<(String, String)> {
 enum ResolvedProviders {
     Realtime(ProviderSpec),
     Cascaded {
+        duplex: bool,
         stt: ProviderSpec,
         llm: ProviderSpec,
         tts: ProviderSpec,
@@ -217,11 +221,37 @@ where
             };
             Ok(ResolvedProviders::Realtime(resolve(&bare)?))
         }
-        TopologyConfig::Cascaded { stt, llm, tts } => Ok(ResolvedProviders::Cascaded {
-            stt: resolve(stt)?,
-            llm: resolve(llm)?,
-            tts: resolve(tts)?,
-        }),
+        TopologyConfig::Cascaded { stt, llm, tts } => {
+            let stt = resolve(stt)?;
+            let duplex = match stt.options.get("duplex") {
+                None => false,
+                Some(serde_json::Value::Bool(enabled)) => *enabled,
+                Some(_) => {
+                    return Err(FlowcatError::Session(
+                        "stt.options.duplex must be a boolean".into(),
+                    ))
+                }
+            };
+            if !duplex
+                && stt.provider.eq_ignore_ascii_case("fish")
+                && stt
+                    .options
+                    .get("turn_detection")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    == Some("manual")
+            {
+                return Err(FlowcatError::Session(
+                    "Fish manual turn detection requires stt.options.duplex: true".into(),
+                ));
+            }
+            Ok(ResolvedProviders::Cascaded {
+                duplex,
+                stt,
+                llm: resolve(llm)?,
+                tts: resolve(tts)?,
+            })
+        }
     }
 }
 
@@ -301,19 +331,42 @@ where
             .run()
             .await
         }
-        ResolvedProviders::Cascaded { stt, llm, tts } => {
+        ResolvedProviders::Cascaded {
+            duplex,
+            stt,
+            llm,
+            tts,
+        } => {
             let (stt_svc, llm_svc, tts_svc) = factory::cascaded(&stt, &llm, &tts)?;
             let config = CascadedConfig {
                 system_prompt: Some(brain.system_prompt()),
                 ..Default::default()
             };
-            flowcat_core::pipeline::build_cascaded_call_with_observers(
-                transport, stt_svc, llm_svc, tts_svc, brain, session, run_id, token, config,
-                observers,
-            )
-            .await?
-            .run()
-            .await
+            let task = if duplex {
+                use flowcat_core::audio::{MockVad, VadProcessor};
+
+                // Match the duplex builder's input rate. Unscripted MockVad
+                // applies Flowcat's volume gate and debounce to actual PCM.
+                let rate = if stt_svc.streaming_mode().is_some() {
+                    transport.carrier_rate()
+                } else {
+                    config.task_params.audio_in_sample_rate
+                };
+                let window = (rate / 50).max(1) as usize;
+                let vad = VadProcessor::new(MockVad::new(rate, window), window);
+                flowcat_core::pipeline::build_cascaded_call_duplex(
+                    transport, vad, stt_svc, llm_svc, tts_svc, brain, session, run_id, token,
+                    config, observers,
+                )
+                .await?
+            } else {
+                flowcat_core::pipeline::build_cascaded_call_with_observers(
+                    transport, stt_svc, llm_svc, tts_svc, brain, session, run_id, token, config,
+                    observers,
+                )
+                .await?
+            };
+            task.run().await
         }
     }
 }
@@ -321,6 +374,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fish_live_can_share_the_asr_key_or_use_its_own() {
+        assert_eq!(
+            key_env_var_names("Fish-Live"),
+            [
+                "FISH_LIVE_API_KEY",
+                "FLOWCAT_FISH_LIVE_API_KEY",
+                "FISH_API_KEY"
+            ]
+        );
+    }
+
+    #[test]
+    fn reject_manual_fish_without_duplex_after_resolution() {
+        let topology = TopologyConfig::Cascaded {
+            stt: cfg_spec("deepgram", "nova-3"),
+            llm: cfg_spec("openai", "gpt-4o"),
+            tts: cfg_spec("fish-live", "voice"),
+        };
+        let result = resolve_providers(&topology, |spec| {
+            if spec.provider == "deepgram" {
+                Ok(ProviderSpec::new("Fish").with_option("turn_detection", " manual "))
+            } else {
+                Ok(spec.clone())
+            }
+        });
+        assert!(matches!(result, Err(FlowcatError::Session(msg)) if msg.contains("duplex")));
+    }
+
+    #[test]
+    fn duplex_requires_explicit_boolean_opt_in() {
+        let topology = |options: &str| {
+            serde_yaml::from_str::<TopologyConfig>(&format!(
+                r#"
+mode: cascaded
+stt: {{ provider: fish, options: {{ {options} }} }}
+llm: {{ provider: openai }}
+tts: {{ provider: fish-live }}
+"#
+            ))
+            .unwrap()
+        };
+        let resolve = |opts: &str| resolve_providers(&topology(opts), |spec| Ok(spec.clone()));
+        assert!(matches!(
+            resolve("duplex: true, turn_detection: manual"),
+            Ok(ResolvedProviders::Cascaded { duplex: true, .. })
+        ));
+        assert!(resolve("duplex: false, turn_detection: manual").is_err());
+        assert!(resolve("duplex: 'true'").is_err());
+    }
 
     #[test]
     fn gemini_family_checks_google_api_key_first() {
@@ -447,7 +551,13 @@ mod tests {
         })
         .unwrap();
         match resolved {
-            ResolvedProviders::Cascaded { stt, llm, tts } => {
+            ResolvedProviders::Cascaded {
+                duplex,
+                stt,
+                llm,
+                tts,
+            } => {
+                assert!(!duplex);
                 assert_eq!(stt.api_key, "deepgram-key");
                 assert_eq!(llm.api_key, "openai-key");
                 assert_eq!(tts.api_key, "cartesia-key");
