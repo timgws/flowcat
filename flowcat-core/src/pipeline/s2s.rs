@@ -353,31 +353,55 @@ impl FrameProcessor for TransportInput {
 /// loop and [`TransportOutput`]'s `send_audio`/`send_clear`. In `Call::run` the
 /// single `select!` task owns the whole transport and interleaves recv/send on it;
 /// the processor split needs both a reader and a writer task, so the one transport
-/// object is shared here. `recv` mostly awaits new media, releasing the lock so a
-/// concurrent `send_audio` is never starved.
-pub(crate) struct SharedTransport<T: MediaTransport>(Arc<tokio::sync::Mutex<T>>);
+/// object is shared here. In streaming mode an outbound writer wakes an idle
+/// reader before acquiring the mutex. This requires cancellation-safe recv,
+/// as in the single-task call loop.
+pub(crate) struct SharedTransport<T: MediaTransport>(
+    Arc<tokio::sync::Mutex<T>>,
+    Option<Arc<tokio::sync::Notify>>,
+);
 
 impl<T: MediaTransport> Clone for SharedTransport<T> {
     fn clone(&self) -> Self {
-        SharedTransport(self.0.clone())
+        SharedTransport(self.0.clone(), self.1.clone())
     }
 }
 
 impl<T: MediaTransport> SharedTransport<T> {
+    pub(crate) fn streaming(mut self, enabled: bool) -> Self {
+        self.1 = enabled.then(Default::default);
+        self
+    }
     pub(crate) fn new(t: T) -> Self {
-        SharedTransport(Arc::new(tokio::sync::Mutex::new(t)))
+        SharedTransport(Arc::new(tokio::sync::Mutex::new(t)), None)
     }
 }
 
 #[async_trait]
 impl<T: MediaTransport> MediaTransport for SharedTransport<T> {
     async fn recv(&mut self) -> Option<MediaIn> {
-        self.0.lock().await.recv().await
+        let Some(wake) = &self.1 else {
+            return self.0.lock().await.recv().await;
+        };
+        loop {
+            let mut io = self.0.lock().await;
+            tokio::select! {
+                biased;
+                _=wake.notified()=>(),
+                item=io.recv()=>return item,
+            }
+        }
     }
     async fn send_audio(&mut self, chunk: AudioChunk) -> std::result::Result<(), FlowcatError> {
+        if let Some(wake) = &self.1 {
+            wake.notify_one();
+        }
         self.0.lock().await.send_audio(chunk).await
     }
     async fn send_clear(&mut self) -> std::result::Result<(), FlowcatError> {
+        if let Some(wake) = &self.1 {
+            wake.notify_one();
+        }
         self.0.lock().await.send_clear().await
     }
     fn carrier_rate(&self) -> u32 {
@@ -417,7 +441,15 @@ pub(crate) fn spawn_transport_pump<T: MediaTransport + 'static>(
                 }
                 // Carrier stop or transport exhausted → drain the pipeline.
                 Some(MediaIn::Stop) | None => {
-                    h.end();
+                    // A remote hangup cannot consume pending model or speech work.
+                    // An explicit application End still requests graceful drain.
+                    if transport.1.is_some() {
+                        let _ = h.emit(Frame::Cancel {
+                            reason: Some("transport closed".into()),
+                        });
+                    } else {
+                        h.end();
+                    }
                     break;
                 }
             }

@@ -41,7 +41,12 @@ struct Recognition {
 }
 
 impl Recognition {
-    fn spawn(mut session: Session<SttCommand>, link: Link, cancel: CancellationToken) -> Self {
+    fn spawn(
+        mut session: Session<SttCommand>,
+        link: Link,
+        cancel: CancellationToken,
+        generation: Option<watch::Sender<u64>>,
+    ) -> Self {
         let commands = session.commands.clone();
         let pump = AbortOnDropHandle::new(tokio::spawn(async move {
             tokio::select! {
@@ -49,6 +54,9 @@ impl Recognition {
                 _ = cancel.cancelled() => (),
                 _ = async {
                     while let Some(event) = session.events.recv().await {
+                        if matches!(event,Frame::UserStartedSpeaking) {
+                            if let Some(clock)=&generation {clock.send_modify(|id|*id+=1);}
+                        }
                         if matches!(event,Frame::Error{..}) {link.push_up(event).await;} else {link.push_down(event).await;}
                     }
                     if let Err(e) = session.join().await {
@@ -69,6 +77,7 @@ pub struct SttProcessor<S: SttService> {
     /// internal streaming reader from the same handle).
     svc: Arc<Mutex<S>>,
     mode: Option<Endpointing>,
+    generation: Option<watch::Sender<u64>>,
     reports_usage: bool,
     cancel: CancellationToken,
     recognition: Option<Recognition>,
@@ -79,10 +88,15 @@ pub struct SttProcessor<S: SttService> {
 }
 
 impl<S: SttService> SttProcessor<S> {
+    pub(crate) fn with_turn_interrupt(mut self, generation: Option<watch::Sender<u64>>) -> Self {
+        self.generation = generation;
+        self
+    }
     /// Wrap `svc` as a pipeline processor.
     pub fn new(svc: S) -> Self {
         Self {
             mode: svc.streaming_mode(),
+            generation: None,
             reports_usage: svc.reports_usage(),
             svc: Arc::new(Mutex::new(svc)),
             pending_audio_seconds: 0.0,
@@ -159,6 +173,7 @@ impl<S: SttService + 'static> FrameProcessor for SttProcessor<S> {
                         session,
                         link.clone(),
                         self.cancel.clone(),
+                        self.generation.clone(),
                     ));
                 }
                 if let Some(recognition) = &self.recognition {

@@ -1666,7 +1666,7 @@ where
     let state: SharedState = Arc::new(Mutex::new(LiveState::new(carrier_rate)));
 
     // 4. Share the one transport between the pump (recv) and the sink (send).
-    let shared = SharedTransport::new(transport);
+    let shared = SharedTransport::new(transport).streaming(tts.aggregation().is_some());
 
     // 5. The end-request channel (reused pattern): an inner processor (brain End)
     //    requests a clean drain through the pipeline head.
@@ -1835,7 +1835,7 @@ where
         initial_tools_json,
     )));
     let state: SharedState = Arc::new(Mutex::new(LiveState::new(carrier_rate)));
-    let shared = SharedTransport::new(transport);
+    let shared = SharedTransport::new(transport).streaming(tts.aggregation().is_some());
     let (end_tx, mut end_rx) = tokio::sync::mpsc::unbounded_channel::<Frame>();
 
     // TurnMute is retained ONLY for the sink's End-of-call playout drain; it is
@@ -1873,14 +1873,25 @@ where
         let notifier = bot_notifier.clone();
         let latch = suppress_latch.clone();
         let notify = interrupt_notify.clone();
+        let hangup = end_tx.clone();
         tokio::spawn(async move {
             if streaming {
                 let mut clock = generation_rx;
                 while clock.changed().await.is_ok() {
                     let id = *clock.borrow_and_update();
                     notifier.on_interruption();
-                    if let Err(e) = transport.send_clear().await {
-                        tracing::warn!(error=%e,"carrier clear failed");
+                    if !matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            transport.send_clear()
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        let _ = hangup.send(Frame::Cancel {
+                            reason: Some("carrier clear failed".into()),
+                        });
+                        return;
                     }
                     clear_tx.send_replace(id);
                 }
@@ -1904,8 +1915,10 @@ where
 
     let mut processors: Vec<Box<dyn FrameProcessor>> = vec![
         Box::new(TransportInput::new()),
-        Box::new(vad),
-        Box::new(SttProcessor::new(stt)),
+        Box::new(
+            SttProcessor::new(stt)
+                .with_turn_interrupt((continuous && streaming).then_some(generation_tx.clone())),
+        ),
         Box::new(
             UserContextAggregator::new(ctx.clone(), summarizer, config.summarizer_cfg)
                 .with_generation(generation.clone())
@@ -1955,6 +1968,9 @@ where
             state.clone(),
         )),
     ];
+    if !(continuous && streaming) {
+        processors.insert(1, Box::new(vad));
+    }
     if !continuous {
         processors.insert(2, Box::new(SpeechGate::new()));
     }
@@ -2543,6 +2559,86 @@ mod tests {
 
     use crate::pipeline::s2s_test_mocks::{Captured, MockSession, MockSocket, CARRIER_RATE};
     use crate::processor::frame::FunctionCall;
+    #[tokio::test]
+    async fn streaming_interrupted_relay_finishes_once_without_blocking_new_speech() {
+        use crate::pipeline::s2s_test_mocks::MockBrain;
+        use crate::processor::frame::{Direction, FrameMeta};
+        #[derive(Default)]
+        struct Relay {
+            started: tokio::sync::Notify,
+            finish: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl ToolRelay for Relay {
+            async fn node_tools(&self, _: &str) -> Vec<crate::types::ToolDecl> {
+                vec![]
+            }
+            async fn relay(&self, _: &str, _: &str, _: &Value) -> String {
+                self.started.notify_one();
+                self.finish.notified().await;
+                "ok".into()
+            }
+        }
+        let (tx, rx) = watch::channel(0);
+        let relay = Arc::new(Relay::default());
+        let state = Arc::new(Mutex::new(LiveState::new(8000)));
+        let mut brain = BrainProcessor::new(
+            MockBrain::new(Default::default()),
+            relay.clone(),
+            ["book".to_string()].into(),
+            state.clone(),
+            tokio::sync::mpsc::unbounded_channel().0,
+        )
+        .with_generation(Some(rx));
+        let (next, mut downstream) = crate::processor::runtime::channel("tts".into(), 4);
+        let (prev, mut upstream) = crate::processor::runtime::channel("bridge".into(), 4);
+        let link = Link {
+            next: Some(next),
+            prev: Some(prev),
+            name: "brain".into(),
+            clock: crate::processor::Clock::new(),
+            observer: None,
+            enable_metrics: false,
+            enable_usage_metrics: false,
+            ttfb_start: Arc::default(),
+            processing_start: Arc::default(),
+        };
+        let env = |frame: Frame, g| Envelope {
+            meta: FrameMeta::tagged(&frame, Some(g)),
+            frame,
+            direction: Direction::Downstream,
+        };
+        let call = Frame::Custom(Arc::new(ModelToolCall {
+            id: "1".into(),
+            name: "book".into(),
+            args: json!({}),
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) =
+                tokio::join!(brain.process_frame(env(call.clone(), 0), &link), async {
+                    relay.started.notified().await;
+                    tx.send_replace(1);
+                });
+            result.unwrap();
+            brain.process_frame(env(call, 0), &link).await.unwrap();
+            brain
+                .process_frame(env(Frame::LlmText("fresh".into()), 1), &link)
+                .await
+                .unwrap();
+            assert_eq!(
+                downstream.normal.recv().await.unwrap().meta.generation(),
+                Some(1)
+            );
+            relay.finish.notify_one();
+            assert_eq!(
+                upstream.system.recv().await.unwrap().meta.generation(),
+                Some(0)
+            );
+            assert_eq!(state.lock().unwrap().tool_calls, 1);
+        })
+        .await
+        .unwrap();
+    }
     #[tokio::test]
     async fn streaming_delayed_clear_releases_only_new_audio() {
         let (tx, current) = watch::channel(0);
@@ -3165,3 +3261,6 @@ mod tests {
         assert_eq!(snap.messages[0]["content"], "already a string");
     }
 }
+
+#[cfg(test)]
+mod duplex_tests;
