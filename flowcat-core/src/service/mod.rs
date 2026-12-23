@@ -42,6 +42,10 @@ pub type Tool = ToolDecl;
 /// then final `Transcription`. Mirrors pipecat `STTService`.
 #[async_trait]
 pub trait SttService: Send {
+    /// True when the worker emits SttUsage from acknowledged or submitted audio.
+    fn reports_usage(&self) -> bool {
+        false
+    }
     /// Advertise an independent event stream to the cascaded adapters.
     fn streaming_mode(&self) -> Option<Endpointing> {
         None
@@ -115,6 +119,9 @@ pub trait LlmService: Send {
 
 #[async_trait]
 impl SttService for Box<dyn SttService> {
+    fn reports_usage(&self) -> bool {
+        (**self).reports_usage()
+    }
     /// Advertise an independent event stream to the cascaded adapters.
     fn streaming_mode(&self) -> Option<Endpointing> {
         (**self).streaming_mode()

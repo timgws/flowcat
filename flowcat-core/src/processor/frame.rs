@@ -84,6 +84,21 @@ pub struct FrameMeta {
 }
 
 impl FrameMeta {
+    /// Originating speech generation, preserved through generated frames.
+    pub fn generation(&self) -> Option<u64> {
+        self.extra.as_ref()?.get("generation")?.as_u64()
+    }
+    pub(crate) fn tagged(frame: &Frame, generation: Option<u64>) -> Self {
+        let mut meta = Self::new(frame);
+        if let Some(g) = generation {
+            meta.extra = Some(Arc::new(serde_json::Map::from_iter([(
+                "generation".into(),
+                g.into(),
+            )])));
+        }
+        meta
+    }
+
     /// A fresh meta for `frame` with a new monotonic id and the frame's static
     /// `name`. The common path for producing a frame inside a processor.
     pub fn new(frame: &Frame) -> Self {

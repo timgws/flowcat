@@ -69,6 +69,7 @@ pub struct SttProcessor<S: SttService> {
     /// internal streaming reader from the same handle).
     svc: Arc<Mutex<S>>,
     mode: Option<Endpointing>,
+    reports_usage: bool,
     cancel: CancellationToken,
     recognition: Option<Recognition>,
     /// Audio seconds forwarded to STT since the last `SttUsage` flush. Flushed
@@ -82,6 +83,7 @@ impl<S: SttService> SttProcessor<S> {
     pub fn new(svc: S) -> Self {
         Self {
             mode: svc.streaming_mode(),
+            reports_usage: svc.reports_usage(),
             svc: Arc::new(Mutex::new(svc)),
             pending_audio_seconds: 0.0,
             recognition: None,
@@ -122,18 +124,20 @@ impl<S: SttService + 'static> FrameProcessor for SttProcessor<S> {
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         if let Frame::InputAudio(audio) = &env.frame {
-            // Accrue the audio duration fed to STT (the billable basis for
-            // per-minute streaming STT); flush as an `SttUsage` metric each ~1s.
-            let channels = audio.num_channels.max(1) as f64;
-            self.pending_audio_seconds +=
-                audio.pcm.len() as f64 / channels / audio.sample_rate.max(1) as f64;
-            if self.pending_audio_seconds >= 1.0 {
-                link.push_down(Frame::Metrics(vec![MetricsData::SttUsage {
-                    processor: "stt".to_string(),
-                    audio_seconds: self.pending_audio_seconds,
-                }]))
-                .await;
-                self.pending_audio_seconds = 0.0;
+            if !self.reports_usage {
+                // Accrue the audio duration fed to STT (the billable basis for
+                // per-minute streaming STT); flush as an `SttUsage` metric each ~1s.
+                let channels = audio.num_channels.max(1) as f64;
+                self.pending_audio_seconds +=
+                    audio.pcm.len() as f64 / channels / audio.sample_rate.max(1) as f64;
+                if self.pending_audio_seconds >= 1.0 {
+                    link.push_down(Frame::Metrics(vec![MetricsData::SttUsage {
+                        processor: "stt".to_string(),
+                        audio_seconds: self.pending_audio_seconds,
+                    }]))
+                    .await;
+                    self.pending_audio_seconds = 0.0;
+                }
             }
         }
         if let Some(mode) = self.mode {
@@ -234,6 +238,8 @@ pub struct LlmProcessor<L: LlmService> {
     /// checked between streamed chunks so an in-flight completion stops pushing
     /// promptly when the user barges in. The frame-path `Interruption` cannot do
     /// this — `process_frame` is already running when it arrives.
+    generation: Option<watch::Receiver<u64>>,
+    cancel: CancellationToken,
     interrupt_flag: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
@@ -243,6 +249,8 @@ impl<L: LlmService> LlmProcessor<L> {
         Self {
             svc: Arc::new(Mutex::new(svc)),
             interrupt_flag: None,
+            generation: None,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -252,8 +260,32 @@ impl<L: LlmService> LlmProcessor<L> {
         self
     }
 
+    pub(crate) fn with_generation(mut self, generation: Option<watch::Receiver<u64>>) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    async fn run(&self, ctx: &LlmContext, link: &Link, origin: Option<u64>) {
+        let mut generation = self.generation.clone();
+        let tag = origin.or_else(|| generation.as_ref().map(|rx| *rx.borrow()));
+        let obsolete = async {
+            match generation.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|g| Some(*g) != tag).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _=self.cancel.cancelled()=>(),
+            _=obsolete=>(),
+            _=self.drive(ctx,link,tag)=>(),
+        }
+    }
+
     /// Run the LLM over `ctx`, pushing each streamed frame downstream in order.
-    async fn run(&self, ctx: &LlmContext, link: &Link) {
+    async fn drive(&self, ctx: &LlmContext, link: &Link, tag: Option<u64>) {
         tracing::debug!(messages = ctx.messages.len(), "cascaded LLM run");
         let mut guard = self.svc.lock().await;
         // `run_llm` returns a `BoxStream<'a, Frame>` borrowing the guard, so the
@@ -278,7 +310,8 @@ impl<L: LlmService> LlmProcessor<L> {
                         }
                     }
                     pushed += 1;
-                    link.push_down(f).await;
+                    link.push(FrameMeta::tagged(&f, tag), f, Direction::Downstream)
+                        .await;
                 }
                 None
             }
@@ -308,6 +341,7 @@ impl<L: LlmService + 'static> FrameProcessor for LlmProcessor<L> {
     }
 
     async fn start(&mut self, _s: &ProcessorSetup, p: &StartParams) -> Result<()> {
+        self.cancel = _s.cancel.clone();
         self.svc.lock().await.start(p).await
     }
 
@@ -319,7 +353,7 @@ impl<L: LlmService + 'static> FrameProcessor for LlmProcessor<L> {
         match &env.frame {
             // The aggregated context to run (the cascaded path's single trigger).
             Frame::LlmContext(ctx) => {
-                self.run(ctx, link).await;
+                self.run(ctx, link, env.meta.generation()).await;
             }
             // Fallback (no-aggregator fixture path): a bare final transcription —
             // wrap it in a single-message context so the adapter still works. The
@@ -332,7 +366,7 @@ impl<L: LlmService + 'static> FrameProcessor for LlmProcessor<L> {
                     messages: vec![json!({"role": "user", "content": text})],
                     tools: vec![],
                 };
-                self.run(&ctx, link).await;
+                self.run(&ctx, link, env.meta.generation()).await;
             }
             // Live tool-set update (pipecat `ServiceUpdateSettingsFrame` → Llm).
             Frame::UpdateSettings {
@@ -403,13 +437,7 @@ async fn feed_text(
 
 async fn synthesis_events(mut session: Session<TtsCommand>, link: &Link, generation: Option<u64>) {
     let push = |frame: Frame| async move {
-        let mut meta = FrameMeta::new(&frame);
-        if let Some(id) = generation {
-            meta.extra = Some(Arc::new(serde_json::Map::from_iter([(
-                "generation".into(),
-                json!(id),
-            )])));
-        }
+        let meta = FrameMeta::tagged(&frame, generation);
         link.push(meta, frame, Direction::Downstream).await;
     };
     let mut started = false;
@@ -929,6 +957,54 @@ mod streaming_tests {
     }
 
     struct Synth;
+    #[tokio::test]
+    async fn streaming_cancel_stalled_model_and_keep_new_turn() {
+        struct Stalled(bool);
+        #[async_trait]
+        impl LlmService for Stalled {
+            fn name(&self) -> &str {
+                "stalled"
+            }
+            async fn start(&mut self, _: &StartParams) -> Result<()> {
+                Ok(())
+            }
+            fn set_tools(&mut self, _: Vec<crate::service::Tool>) {}
+            async fn run_llm<'a>(
+                &'a mut self,
+                _: &'a LlmContext,
+            ) -> Result<futures::stream::BoxStream<'a, Frame>> {
+                if !self.0 {
+                    self.0 = true;
+                    std::future::pending::<()>().await;
+                }
+                Ok(futures::stream::iter([Frame::LlmResponseStart]).boxed())
+            }
+        }
+        let (tx, generation) = watch::channel(0);
+        let mut llm = LlmProcessor::new(Stalled(false)).with_generation(Some(generation));
+        let (link, mut sink) = test_link();
+        let turn = || {
+            down(Frame::LlmContext(Arc::new(LlmContext {
+                messages: vec![],
+                tools: vec![],
+            })))
+        };
+        timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                async {
+                    llm.process_frame(turn(), &link).await.unwrap();
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    tx.send_replace(1);
+                }
+            );
+            llm.process_frame(turn(), &link).await.unwrap();
+            assert_eq!(sink.normal.recv().await.unwrap().meta.generation(), Some(1));
+        })
+        .await
+        .unwrap();
+    }
     #[async_trait]
     impl TtsService for Synth {
         fn name(&self) -> &str {
