@@ -744,11 +744,12 @@ impl FrameProcessor for UserContextAggregator {
 /// the shared rolling context as an `assistant` message, and emits a
 /// [`Frame::TtsSpeak`] to synthesize it (pipecat `LLMAssistantContextAggregator`).
 ///
-/// `LlmText` chunks are buffered (not forwarded individually); the assembled reply
+/// With a batch synthesizer, text is buffered and the assembled reply
 /// is emitted once as a `TtsSpeak` on `LlmResponseEnd`, so the TTS service speaks
-/// whole utterances. The framing + text frames are still forwarded so downstream
+/// whole utterances. Streaming synthesizers receive each delta exactly once. Downstream
 /// transcript taps observe the response. Everything else passes through unchanged.
 pub struct AssistantContextAggregator {
+    streaming: bool,
     ctx: SharedContext,
     /// The in-progress assistant turn (accrued `LlmText`).
     buffer: String,
@@ -761,9 +762,14 @@ pub struct AssistantContextAggregator {
 }
 
 impl AssistantContextAggregator {
+    fn streaming(mut self, enabled: bool) -> Self {
+        self.streaming = enabled;
+        self
+    }
     fn new(ctx: SharedContext) -> Self {
         Self {
             ctx,
+            streaming: false,
             buffer: String::new(),
             in_response: false,
             transcript_state: None,
@@ -815,16 +821,12 @@ impl FrameProcessor for AssistantContextAggregator {
                 link.push(env.meta, env.frame, env.direction).await;
             }
             Frame::LlmText(chunk) => {
-                // Accrue the streamed token and CONSUME it (do NOT forward). The
-                // assembled reply is emitted once as a `TtsSpeak` on `LlmResponseEnd`,
-                // so the TTS service speaks the whole utterance exactly once.
-                // Forwarding each token would make `TtsProcessor` synthesize every
-                // word individually (it also speaks raw `LlmText` — its no-aggregator
-                // fallback), producing the choppy word-by-word "hi. how. can. i…"
-                // double-speak. The bot transcript is tapped directly below
-                // (`push_bot`), so nothing downstream needs the raw tokens. Symmetric
-                // with `UserContextAggregator`, which consumes the `Transcription`.
-                self.buffer.push_str(chunk);
+                if self.in_response {
+                    self.buffer.push_str(chunk);
+                    if self.streaming {
+                        link.push(env.meta, env.frame, env.direction).await;
+                    }
+                }
             }
             Frame::LlmResponseEnd => {
                 self.in_response = false;
@@ -840,12 +842,13 @@ impl FrameProcessor for AssistantContextAggregator {
                         let mut c = self.ctx.lock().unwrap();
                         c.push("assistant", &reply);
                     }
-                    // Drive TTS with the whole assembled utterance.
-                    link.push_down(Frame::TtsSpeak {
-                        text: reply,
-                        append_to_context: Some(false),
-                    })
-                    .await;
+                    if !self.streaming {
+                        link.push_down(Frame::TtsSpeak {
+                            text: reply,
+                            append_to_context: Some(false),
+                        })
+                        .await;
+                    }
                 }
                 link.push(env.meta, env.frame, env.direction).await;
             }
@@ -921,7 +924,9 @@ where
             config.summarizer_cfg,
         )),
         Box::new(LlmProcessor::new(llm)),
-        Box::new(AssistantContextAggregator::new(ctx.clone())),
+        Box::new(
+            AssistantContextAggregator::new(ctx.clone()).streaming(tts.aggregation().is_some()),
+        ),
         Box::new(TtsProcessor::new(tts)),
     ];
     (Pipeline::new(processors), config.task_params)
@@ -1564,7 +1569,11 @@ where
             state.clone(),
             end_tx.clone(),
         )),
-        Box::new(AssistantContextAggregator::new(ctx.clone()).with_transcript_state(state.clone())),
+        Box::new(
+            AssistantContextAggregator::new(ctx.clone())
+                .streaming(tts.aggregation().is_some())
+                .with_transcript_state(state.clone()),
+        ),
         Box::new(TtsProcessor::new(tts)),
         Box::new(CascadedTransportOutput::new(
             shared.clone(),
@@ -1740,7 +1749,11 @@ where
             state.clone(),
             end_tx.clone(),
         )),
-        Box::new(AssistantContextAggregator::new(ctx.clone()).with_transcript_state(state.clone())),
+        Box::new(
+            AssistantContextAggregator::new(ctx.clone())
+                .streaming(tts.aggregation().is_some())
+                .with_transcript_state(state.clone()),
+        ),
         Box::new(TtsProcessor::new(tts)),
         Box::new(
             CascadedTransportOutput::new(
@@ -1799,6 +1812,109 @@ mod tests {
     use crate::service::{MockLlm, MockStt, MockTts};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+    // A token stream whose last item is causally dependent on audio at the sink.
+    #[tokio::test]
+    async fn streaming_audio_before_response_end() {
+        use crate::service::{Aggregation, Session, Tool, TtsCommand};
+        use futures::{stream, StreamExt};
+        use tokio::sync::Notify;
+        struct Slow(Arc<Notify>);
+        #[async_trait]
+        impl LlmService for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            async fn start(&mut self, _: &StartParams) -> Result<()> {
+                Ok(())
+            }
+            fn set_tools(&mut self, _: Vec<Tool>) {}
+            async fn run_llm<'a>(
+                &'a mut self,
+                _: &'a LlmContext,
+            ) -> Result<futures::stream::BoxStream<'a, Frame>> {
+                let barrier = self.0.clone();
+                Ok(stream::iter([
+                    Frame::LlmResponseStart,
+                    Frame::LlmText("Hello world. ".into()),
+                ])
+                .chain(stream::once(async move {
+                    barrier.notified().await;
+                    Frame::LlmResponseEnd
+                }))
+                .boxed())
+            }
+        }
+        struct AudioTap(Arc<Notify>, AtomicUsize);
+        #[async_trait]
+        impl FrameObserver for AudioTap {
+            async fn on_process(&self, e: &FrameEvent<'_>) {
+                if matches!(e.frame, Frame::OutputAudio(_)) {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    self.0.notify_one();
+                }
+            }
+        }
+        struct Streaming;
+        #[async_trait]
+        impl TtsService for Streaming {
+            fn name(&self) -> &str {
+                "streaming"
+            }
+            fn sample_rate(&self) -> u32 {
+                8000
+            }
+            async fn start(&mut self, _: &StartParams) -> Result<()> {
+                Ok(())
+            }
+            fn aggregation(&self) -> Option<Aggregation> {
+                Some(Aggregation::default())
+            }
+            async fn run_tts(&mut self, _: &str) -> Result<Vec<Frame>> {
+                panic!("buffered synthesis")
+            }
+            fn open_stream(&mut self) -> Result<Session<TtsCommand>> {
+                Ok(Session::spawn(2, |mut commands, events| async move {
+                    while let Some(c) = commands.recv().await {
+                        match c {
+                            TtsCommand::Text(text) => {
+                                assert_eq!(text.trim(), "Hello world.");
+                                events
+                                    .send(Frame::TtsAudio {
+                                        audio: Arc::new(AudioFrame::mono(vec![1; 160], 8000)),
+                                        context_id: None,
+                                    })
+                                    .await
+                                    .unwrap();
+                            }
+                            TtsCommand::Finish => break,
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                }))
+            }
+        }
+        let barrier = Arc::new(Notify::new());
+        let tap = Arc::new(AudioTap(barrier.clone(), AtomicUsize::new(0)));
+        let task = build_cascaded_task_with_observers(
+            MockStt::new("hello"),
+            Slow(barrier),
+            Box::new(Streaming) as Box<dyn TtsService>,
+            CascadedConfig::default(),
+            vec![tap.clone()],
+        );
+        task.queue_frame(Frame::InputAudio(Arc::new(AudioFrame::mono(
+            vec![1; 320],
+            16000,
+        ))))
+        .await;
+        task.stop_when_done().await;
+        tokio::time::timeout(Duration::from_secs(3), task.run())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tap.1.load(Ordering::SeqCst), 1);
+    }
 
     /// An observer that records every processed frame name + flags output audio.
     /// `on_process` fires once **per processor** that receives a frame, so a
