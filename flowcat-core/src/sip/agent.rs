@@ -127,6 +127,7 @@ pub struct InboundInvite {
     pub to_did: String,
     /// The peer's SDP offer (the INVITE body), already parsed for media params.
     offer: sdp::SdpMedia,
+    offered_events: Option<sdp::EventFormat>,
     /// The rsipstack server dialog to accept/reject.
     dialog: ServerInviteDialog,
     /// The dialog layer this dialog lives in, so teardown (answer's supervisor or
@@ -151,9 +152,23 @@ impl InboundInvite {
     /// [`SipTransport`] whose hangup token is wired to this dialog's `Terminated`
     /// state. Consumes `self`.
     pub async fn answer(self) -> Result<SipTransport, FlowcatError> {
+        self.answer_inner(None).await
+    }
+
+    /// Accept offered telephone events. This negotiates formats only.
+    /// Event packets are discarded until keypad delivery is implemented.
+    pub async fn answer_with_events(self) -> Result<SipTransport, FlowcatError> {
+        let events = self.offered_events;
+        self.answer_inner(events).await
+    }
+
+    async fn answer_inner(
+        self,
+        events: Option<sdp::EventFormat>,
+    ) -> Result<SipTransport, FlowcatError> {
         let codec = self.offer.codec;
         let (rtp_sock, rtp_port) = bind_rtp_socket(self.rtp_port_base, self.rtp_port_tries).await?;
-        let answer_sdp = sdp::build_answer(self.advertise_ip, rtp_port, codec);
+        let answer_sdp = sdp::build_answer_with_events(self.advertise_ip, rtp_port, codec, events);
 
         // Peer RTP address from their offer.
         let peer = SocketAddr::new(IpAddr::V4(self.offer.ip), self.offer.port);
@@ -172,12 +187,13 @@ impl InboundInvite {
             hangup.clone(),
         );
 
-        Ok(SipTransport::start(
+        Ok(SipTransport::start_with_events(
             rtp_sock,
             peer,
             codec,
             self.call_id,
             hangup,
+            sdp::EventMaps::negotiate(events, self.offered_events),
         ))
     }
 
@@ -401,6 +417,25 @@ impl SipAgent {
         to_e164: &str,
         caller_id: Option<&str>,
     ) -> Result<SipTransport, FlowcatError> {
+        self.originate_inner(to_e164, caller_id, false).await
+    }
+
+    /// Offer telephone events alongside G.711. This negotiates formats only.
+    /// Event packets are discarded until keypad delivery is implemented.
+    pub async fn originate_with_events(
+        &self,
+        to_e164: &str,
+        caller_id: Option<&str>,
+    ) -> Result<SipTransport, FlowcatError> {
+        self.originate_inner(to_e164, caller_id, true).await
+    }
+
+    async fn originate_inner(
+        &self,
+        to_e164: &str,
+        caller_id: Option<&str>,
+        events: bool,
+    ) -> Result<SipTransport, FlowcatError> {
         let server = parse_server_uri(&self.cfg.server)?;
         let host = server.host_with_port.clone();
         let caller_user = caller_id.unwrap_or(&self.cfg.caller_id);
@@ -413,7 +448,11 @@ impl SipAgent {
         // Bind RTP + build our G.711 offer (both PCMU & PCMA).
         let (rtp_sock, rtp_port) =
             bind_rtp_socket(self.cfg.rtp_port_base, self.cfg.rtp_port_tries).await?;
-        let offer = sdp::build_offer(self.advertise_ip, rtp_port);
+        let offer = if events {
+            sdp::build_offer_with_events(self.advertise_ip, rtp_port)
+        } else {
+            sdp::build_offer(self.advertise_ip, rtp_port)
+        };
 
         let credential = Credential {
             username: self.cfg.login.clone(),
@@ -447,7 +486,7 @@ impl SipAgent {
 
         // Parse the answer SDP for the peer's RTP address + chosen codec.
         let answer_body = String::from_utf8_lossy(resp.body());
-        let media = sdp::parse(&answer_body)
+        let (media, peer_events) = sdp::parse_with_events(&answer_body)
             .map_err(|e| FlowcatError::Transport(format!("bad answer SDP: {e}")))?;
         let peer = SocketAddr::new(IpAddr::V4(media.ip), media.port);
 
@@ -463,12 +502,13 @@ impl SipAgent {
             hangup.clone(),
         );
 
-        Ok(SipTransport::start(
+        Ok(SipTransport::start_with_events(
             rtp_sock,
             peer,
             media.codec,
             call_id,
             hangup,
+            sdp::EventMaps::negotiate(events.then_some(sdp::KEYPAD), peer_events),
         ))
     }
 
@@ -677,7 +717,7 @@ async fn handle_new_invite(
 
     // Parse the SDP offer.
     let offer_body = String::from_utf8_lossy(tx.original.body());
-    let offer = match sdp::parse(&offer_body) {
+    let (offer, offered_events) = match sdp::parse_with_events(&offer_body) {
         Ok(m) => m,
         Err(e) => {
             tracing::debug!(error = %e, "rejecting INVITE with unusable SDP offer");
@@ -727,6 +767,7 @@ async fn handle_new_invite(
         from,
         to_did,
         offer,
+        offered_events,
         dialog,
         dialog_layer: dialog_layer.clone(),
         advertise_ip,
@@ -1101,7 +1142,10 @@ mod tests {
 
     /// Stand up a caller→callee pair on loopback. Returns both agents and both
     /// media transports once the call is answered and confirmed.
-    async fn establish_loopback_call() -> (SipAgent, SipAgent, SipTransport, SipTransport) {
+    async fn establish_loopback_call(
+        offer_events: bool,
+        accept_events: bool,
+    ) -> (SipAgent, SipAgent, SipTransport, SipTransport) {
         let port_b = free_udp_port().await;
         let callee = start_loopback_agent("sip:127.0.0.1:1".to_string(), port_b).await;
         let port_a = free_udp_port().await;
@@ -1115,17 +1159,43 @@ mod tests {
                 .expect("callee shut down before INVITE");
             // Identity comes from the SIP To user (the dialed number), not the body.
             assert_eq!(invite.to_did, "2000");
-            let transport = invite.answer().await.expect("answer failed");
+            let transport = if accept_events {
+                invite.answer_with_events().await
+            } else {
+                invite.answer().await
+            }
+            .expect("answer failed");
             (callee, transport)
         });
 
-        let caller_tr =
-            tokio::time::timeout(Duration::from_secs(5), caller.originate("2000", None))
-                .await
-                .expect("originate timed out")
-                .expect("outbound call not answered");
+        let caller_tr = tokio::time::timeout(Duration::from_secs(5), async {
+            if offer_events {
+                caller.originate_with_events("2000", None).await
+            } else {
+                caller.originate("2000", None).await
+            }
+        })
+        .await
+        .expect("originate timed out")
+        .expect("outbound call not answered");
         let (callee, callee_tr) = answer.await.expect("answer task panicked");
         (caller, callee, caller_tr, callee_tr)
+    }
+
+    #[tokio::test]
+    async fn event_sdp_loopback_requires_both_peers() {
+        for (offer, answer) in [(true, true), (true, false), (false, true)] {
+            let (caller, callee, a, b) = establish_loopback_call(offer, answer).await;
+            let expected = (offer && answer).then_some(sdp::EventMaps {
+                send: sdp::KEYPAD,
+                receive: sdp::KEYPAD,
+            });
+            assert_eq!(a.event_maps(), expected);
+            assert_eq!(b.event_maps(), expected);
+            drop((a, b));
+            caller.shutdown().await;
+            callee.shutdown().await;
+        }
     }
 
     /// Drain `recv` past `StreamStart` and any (comfort-silence) audio until the
@@ -1150,7 +1220,8 @@ mod tests {
     /// dialogs must be removed from their layers (the leak fix, #1/#2/#3).
     #[tokio::test]
     async fn loopback_agent_hangup_byes_peer_and_removes_both_dialogs() {
-        let (caller, callee, caller_tr, mut callee_tr) = establish_loopback_call().await;
+        let (caller, callee, caller_tr, mut callee_tr) =
+            establish_loopback_call(false, false).await;
 
         // Both legs established → exactly one dialog in each layer.
         assert!(

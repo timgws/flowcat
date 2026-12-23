@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 //! Minimal SDP (RFC 4566) for G.711 telephony — just enough to offer/answer a
-//! single `audio` stream over RTP/AVP with PCMU/PCMA.
+//! single `audio` stream over RTP/AVP with PCMU/PCMA and optional RFC 4733 events.
 //!
 //! Hand-rolled (no `sdp-rs` dep) because our needs are tiny and fixed: one media
 //! line, two possible codecs, ptime 20, sendrecv (see SIP-DESIGN.md §2). We build
@@ -73,26 +73,140 @@ pub struct SdpMedia {
     pub codec: G711Codec,
 }
 
+/// RFC 4733 telephone events at 8 kHz. Bit n permits event n.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventFormat {
+    pub pt: u8,
+    pub allowed: u16,
+}
+
+// Both offered speech codecs use static types 0 and 8, leaving 101 free.
+pub(super) const KEYPAD: EventFormat = EventFormat {
+    pt: 101,
+    allowed: 0x0fff,
+};
+
+/// Payload types are chosen independently by each receiver (RFC 3264).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventMaps {
+    pub send: EventFormat,
+    pub receive: EventFormat,
+}
+
+impl EventMaps {
+    pub(super) fn negotiate(local: Option<EventFormat>, peer: Option<EventFormat>) -> Option<Self> {
+        let (local, peer) = (local?, peer?);
+        let allowed = local.allowed & peer.allowed;
+        (allowed != 0).then_some(Self {
+            send: EventFormat { allowed, ..peer },
+            receive: EventFormat { allowed, ..local },
+        })
+    }
+}
+
+/// Offer PCMU, PCMA and the twelve standard telephone keys.
+pub fn build_offer_with_events(ip: Ipv4Addr, port: u16) -> String {
+    build_sdp(ip, port, &[G711Codec::Pcmu, G711Codec::Pcma], Some(KEYPAD))
+}
+
+/// Answer with the supported subset returned by [`parse_with_events`].
+pub fn build_answer_with_events(
+    ip: Ipv4Addr,
+    port: u16,
+    codec: G711Codec,
+    events: Option<EventFormat>,
+) -> String {
+    build_sdp(ip, port, &[codec], events)
+}
+
+fn event_ranges(mask: u16) -> String {
+    let mut ranges = Vec::new();
+    let mut n = 0;
+    while n < 12 {
+        if mask & (1 << n) != 0 {
+            let start = n;
+            while n < 11 && mask & (1 << (n + 1)) != 0 {
+                n += 1;
+            }
+            ranges.push(if start == n {
+                n.to_string()
+            } else {
+                format!("{start}-{n}")
+            });
+        }
+        n += 1;
+    }
+    ranges.join(",")
+}
+
+fn parse_ranges(value: &str) -> Option<u16> {
+    let mut allowed = 0;
+    for item in value.split(',') {
+        let item = item.trim();
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let first = first.parse::<u8>().ok()?;
+        let last = last.parse::<u8>().ok()?;
+        if first > last {
+            return None;
+        }
+        for code in first..=last.min(11) {
+            allowed |= 1 << code;
+        }
+    }
+    (allowed != 0).then_some(allowed)
+}
+
+#[derive(Default)]
+struct Attributes<'a> {
+    encoding: Option<&'a str>,
+    fmtp: Option<&'a str>,
+}
+
+fn is_mono_8khz(name: &str, expected: &str) -> bool {
+    let Some((encoding, rate)) = name.split_once('/') else {
+        return false;
+    };
+    encoding.eq_ignore_ascii_case(expected) && matches!(rate, "8000" | "8000/1")
+}
+
+impl Attributes<'_> {
+    fn events(&self, pt: u8) -> Option<EventFormat> {
+        if !(96..=127).contains(&pt) || !is_mono_8khz(self.encoding?, "telephone-event") {
+            return None;
+        }
+        // RFC 4733 assumes 0-15 without fmtp. We support only 0-11.
+        let allowed = match self.fmtp {
+            None => KEYPAD.allowed,
+            Some(value) => parse_ranges(value)?,
+        };
+        Some(EventFormat { pt, allowed })
+    }
+}
+
 /// Build an SDP **offer** advertising both PCMU and PCMA at `ip:port`.
 ///
 /// PCMU is listed first (our preference). ptime 20, sendrecv.
 pub fn build_offer(ip: Ipv4Addr, port: u16) -> String {
     // m= line lists both PTs (0 8); rtpmap for each.
-    build_sdp(ip, port, &[G711Codec::Pcmu, G711Codec::Pcma])
+    build_sdp(ip, port, &[G711Codec::Pcmu, G711Codec::Pcma], None)
 }
 
 /// Build an SDP **answer** committing to exactly one `codec` at `ip:port`.
 pub fn build_answer(ip: Ipv4Addr, port: u16, codec: G711Codec) -> String {
-    build_sdp(ip, port, &[codec])
+    build_sdp(ip, port, &[codec], None)
 }
 
 /// Shared SDP body builder for an audio/RTP-AVP stream listing `codecs` (in
 /// order) on the `m=` line, with an `a=rtpmap` per codec, ptime 20, sendrecv.
-fn build_sdp(ip: Ipv4Addr, port: u16, codecs: &[G711Codec]) -> String {
-    let pts: Vec<String> = codecs
+fn build_sdp(ip: Ipv4Addr, port: u16, codecs: &[G711Codec], events: Option<EventFormat>) -> String {
+    let mut pts: Vec<String> = codecs
         .iter()
         .map(|c| c.payload_type().to_string())
         .collect();
+    let events = events.filter(|e| (96..=127).contains(&e.pt) && e.allowed & KEYPAD.allowed != 0);
+    if let Some(e) = events {
+        pts.push(e.pt.to_string());
+    }
     let mut s = String::new();
     s.push_str("v=0\r\n");
     s.push_str(&format!("o=- 0 0 IN IP4 {ip}\r\n"));
@@ -105,6 +219,14 @@ fn build_sdp(ip: Ipv4Addr, port: u16, codecs: &[G711Codec]) -> String {
             "a=rtpmap:{} {}/8000\r\n",
             c.payload_type(),
             c.rtpmap_name()
+        ));
+    }
+    if let Some(e) = events {
+        s.push_str(&format!(
+            "a=rtpmap:{} telephone-event/8000\r\na=fmtp:{} {}\r\n",
+            e.pt,
+            e.pt,
+            event_ranges(e.allowed)
         ));
     }
     s.push_str("a=ptime:20\r\n");
@@ -143,6 +265,13 @@ impl std::fmt::Display for SdpParseError {
 /// line (its preference). For an offer that lists `0 8` we therefore pick PCMU;
 /// `8 0` would pick PCMA. A media-level `c=` line overrides a session-level one.
 pub fn parse(sdp: &str) -> Result<SdpMedia, SdpParseError> {
+    parse_with_events(sdp).map(|(media, _)| media)
+}
+
+/// Parse the first audio section. Unusable keypad mappings leave speech available.
+pub fn parse_with_events(sdp: &str) -> Result<(SdpMedia, Option<EventFormat>), SdpParseError> {
+    let mut attributes = std::collections::HashMap::<u8, Attributes>::new();
+    let mut seen_media = false;
     let mut session_ip: Option<Ipv4Addr> = None;
     let mut media_ip: Option<Ipv4Addr> = None;
     let mut port: Option<u16> = None;
@@ -158,11 +287,12 @@ pub fn parse(sdp: &str) -> Result<SdpMedia, SdpParseError> {
             if let Some(addr) = parse_connection_ipv4(rest) {
                 if in_audio {
                     media_ip = Some(addr);
-                } else {
+                } else if !seen_media {
                     session_ip = Some(addr);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("m=") {
+            seen_media = true;
             if let Some(audio) = rest.strip_prefix("audio ") {
                 if seen_audio {
                     // We commit to exactly one audio stream. A second m=audio
@@ -188,6 +318,24 @@ pub fn parse(sdp: &str) -> Result<SdpMedia, SdpParseError> {
                 // A different (e.g. video) media section starts — leave audio scope.
                 in_audio = false;
             }
+        } else if in_audio {
+            let (mapping, rest) = if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+                (true, rest)
+            } else if let Some(rest) = line.strip_prefix("a=fmtp:") {
+                (false, rest)
+            } else {
+                continue;
+            };
+            let (pt, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let Ok(pt) = pt.parse::<u8>() else { continue };
+            let attr = attributes.entry(pt).or_default();
+            let field = if mapping {
+                &mut attr.encoding
+            } else {
+                &mut attr.fmtp
+            };
+            // Duplicate attributes are ambiguous. Keep an invalid value.
+            *field = Some(if field.is_some() { "" } else { value.trim() });
         }
     }
 
@@ -203,10 +351,22 @@ pub fn parse(sdp: &str) -> Result<SdpMedia, SdpParseError> {
     // Pick the first PCMU/PCMA in the peer's listed order (their preference).
     let codec = media_pts
         .iter()
-        .find_map(|&pt| G711Codec::from_payload_type(pt))
+        .filter_map(|&pt| G711Codec::from_payload_type(pt))
+        .find(|codec| {
+            let Some(name) = attributes
+                .get(&codec.payload_type())
+                .and_then(|a| a.encoding)
+            else {
+                return true;
+            };
+            is_mono_8khz(name, codec.rtpmap_name())
+        })
         .ok_or(SdpParseError::NoSupportedCodec)?;
 
-    Ok(SdpMedia { ip, port, codec })
+    let events = media_pts
+        .iter()
+        .find_map(|&pt| attributes.get(&pt)?.events(pt));
+    Ok((SdpMedia { ip, port, codec }, events))
 }
 
 /// Parse the IPv4 address out of a `c=` line body of the form `IN IP4 <addr>`.
@@ -442,5 +602,85 @@ mod tests {
             parse("v=0\r\nc=IN IP4 1.1.1.1\r\nm=audio 5000 RTP/AVP 111\r\n"),
             Err(SdpParseError::NoSupportedCodec)
         );
+    }
+}
+
+#[cfg(test)]
+mod event_sdp {
+    use super::*;
+
+    #[test]
+    fn static_payload_cannot_be_redefined_as_a_keypad() {
+        let body = "c=IN IP4 127.0.0.1\nm=audio 4000 RTP/AVP 0\na=rtpmap:0 telephone-event/8000";
+        assert_eq!(parse(body), Err(SdpParseError::NoSupportedCodec));
+    }
+
+    fn remote(attrs: &str) -> Option<EventFormat> {
+        let body = format!("c=IN IP4 127.0.0.1\nm=audio 4000 RTP/AVP 8 110\n{attrs}");
+        let (media, events) = parse_with_events(&body).unwrap();
+        assert_eq!(media.codec, G711Codec::Pcma);
+        events
+    }
+
+    #[test]
+    fn asymmetric_answer_and_sparse_ranges() {
+        let offer = build_offer_with_events(Ipv4Addr::LOCALHOST, 5000);
+        assert!(offer.contains("m=audio 5000 RTP/AVP 0 8 101\r\n"));
+        assert!(offer.contains("a=fmtp:101 0-11\r\n"));
+        let local = parse_with_events(&offer).unwrap().1.unwrap();
+        let peer = remote("a=fmtp:110 0-3,6,10-16\na=rtpmap:110 Telephone-Event/8000").unwrap();
+        let maps = EventMaps::negotiate(Some(local), Some(peer)).unwrap();
+        assert_eq!(
+            maps.send,
+            EventFormat {
+                pt: 110,
+                allowed: 0xc4f
+            }
+        );
+        assert_eq!(
+            maps.receive,
+            EventFormat {
+                pt: 101,
+                allowed: 0xc4f
+            }
+        );
+        let answer =
+            build_answer_with_events(Ipv4Addr::LOCALHOST, 6000, G711Codec::Pcma, Some(peer));
+        assert!(answer.contains("m=audio 6000 RTP/AVP 8 110\r\n"));
+        assert_eq!(parse_with_events(&answer).unwrap().1, Some(peer));
+        assert_eq!(EventMaps::negotiate(None, Some(peer)), None);
+        assert_eq!(EventMaps::negotiate(Some(local), None), None);
+    }
+
+    #[test]
+    fn omitted_fmtp_and_invalid_mappings() {
+        let map = "a=rtpmap:110 telephone-event/8000";
+        assert_eq!(remote("a=rtpmap:110 telephone-event/8000/1"), remote(map));
+        assert_eq!(remote("a=rtpmap:110 telephone-event/8000/2"), None);
+        assert_eq!(
+            remote(map),
+            Some(EventFormat {
+                pt: 110,
+                allowed: 0xfff
+            })
+        );
+        for attrs in [
+            "",
+            "a=rtpmap:101 telephone-event/8000",
+            "a=rtpmap:110 telephone-event/16000",
+            "m=video 5000 RTP/AVP 110\na=rtpmap:110 telephone-event/8000",
+        ] {
+            assert_eq!(remote(attrs), None);
+        }
+        for extra in [
+            "a=rtpmap:110 opus/48000",
+            "a=fmtp:110 12-15",
+            "a=fmtp:110 3-1",
+            "a=fmtp:110 0-9,x",
+            "a=fmtp:110 1\na=fmtp:110 2",
+            "a=fmtp:110",
+        ] {
+            assert_eq!(remote(&format!("{map}\n{extra}")), None, "{extra}");
+        }
     }
 }

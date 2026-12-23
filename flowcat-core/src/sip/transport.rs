@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::FlowcatError;
 use crate::sip::rtp::{depacketize, JitterBuffer, RtpSender};
-use crate::sip::sdp::G711Codec;
+use crate::sip::sdp::{EventMaps, G711Codec};
 use crate::transport::media::{MediaIn, MediaTransport};
 use crate::types::AudioChunk;
 
@@ -73,6 +73,7 @@ const OUTBOUND_CHAN_DEPTH: usize = 64;
 /// Construct via [`SipTransport::start`] from a bound RTP socket + the negotiated
 /// session parameters. See the module docs for the task/channel layout.
 pub struct SipTransport {
+    events: Option<EventMaps>,
     /// Carrier-side Call-ID, surfaced once as [`MediaIn::StreamStart`].
     call_id: String,
     /// Set after the first `recv()` so `StreamStart` is emitted exactly once.
@@ -109,6 +110,23 @@ impl SipTransport {
         call_id: String,
         hangup: CancellationToken,
     ) -> Self {
+        Self::start_with_events(socket, peer, codec, call_id, hangup, None)
+    }
+
+    /// Negotiated telephone event formats, if both peers agreed to them.
+    pub fn event_maps(&self) -> Option<EventMaps> {
+        self.events
+    }
+
+    /// Like [`Self::start`] with per-dialog telephone event formats.
+    pub fn start_with_events(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        codec: G711Codec,
+        call_id: String,
+        hangup: CancellationToken,
+        events: Option<EventMaps>,
+    ) -> Self {
         let socket = Arc::new(socket);
         let (inbound_tx, inbound_rx) = mpsc::channel::<AudioChunk>(INBOUND_CHAN_DEPTH);
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<i16>>(OUTBOUND_CHAN_DEPTH);
@@ -123,6 +141,7 @@ impl SipTransport {
         let tx_task = tokio::spawn(tx_loop(socket, peer, codec, outbound_rx, hangup.clone()));
 
         Self {
+            events,
             call_id,
             started: false,
             inbound_rx,
@@ -268,6 +287,11 @@ async fn rx_loop(
                 continue;
             }
         };
+
+        // Only negotiated speech can enter the G.711 jitter/decode path.
+        if pkt.payload_type != codec.payload_type() {
+            continue;
+        }
 
         // SSRC change mid-call (gateway restart / re-INVITE / hold resume): flush
         // the old stream's tail, then reset the jitter window so the new stream's
@@ -458,6 +482,33 @@ mod tests {
             }
             other => panic!("expected Audio, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn event_sdp_keypad_payload_never_becomes_speech() {
+        let (socket, addr, peer, peer_addr) = socket_pair().await;
+        let mut tr = SipTransport::start(
+            socket,
+            peer_addr,
+            G711Codec::Pcmu,
+            "test".into(),
+            CancellationToken::new(),
+        );
+        assert!(matches!(tr.recv().await, Some(MediaIn::StreamStart { .. })));
+        let mut sender = RtpSender::with_seeds(101, 123, 0, 0);
+        peer.send_to(&sender.packetize(&[1, 128, 0, 160]), addr)
+            .await
+            .unwrap();
+        let mut voice = RtpSender::with_seeds(PT_PCMU, 123, 1, 160);
+        for _ in 0..6 {
+            peer.send_to(&voice.packetize(&[255; FRAME_SAMPLES]), addr)
+                .await
+                .unwrap();
+        }
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), tr.recv())
+            .await
+            .unwrap();
+        assert!(matches!(frame, Some(MediaIn::Audio(chunk)) if chunk.pcm.len() == FRAME_SAMPLES));
     }
 
     /// A hangup signal → recv yields Stop.

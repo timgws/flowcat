@@ -26,5 +26,5 @@ pub use agent::{
     InboundInvite, SipAgent, SipConfig, DEFAULT_RTP_PORT_BASE, DEFAULT_RTP_PORT_TRIES,
 };
 pub use rtp::{depacketize, JitterBuffer, RtpPacket, RtpSender, JITTER_DEPTH};
-pub use sdp::{G711Codec, SdpMedia};
+pub use sdp::{EventFormat, EventMaps, G711Codec, SdpMedia};
 pub use transport::SipTransport;
