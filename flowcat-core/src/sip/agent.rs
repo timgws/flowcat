@@ -155,8 +155,7 @@ impl InboundInvite {
         self.answer_inner(None).await
     }
 
-    /// Accept offered telephone events. This negotiates formats only.
-    /// Event packets are discarded until keypad delivery is implemented.
+    /// Accept offered telephone events. Use [`SipTransport::take_keypad`] for input.
     pub async fn answer_with_events(self) -> Result<SipTransport, FlowcatError> {
         let events = self.offered_events;
         self.answer_inner(events).await
@@ -420,8 +419,7 @@ impl SipAgent {
         self.originate_inner(to_e164, caller_id, false).await
     }
 
-    /// Offer telephone events alongside G.711. This negotiates formats only.
-    /// Event packets are discarded until keypad delivery is implemented.
+    /// Offer telephone events alongside G.711. Use [`SipTransport::take_keypad`] for input.
     pub async fn originate_with_events(
         &self,
         to_e164: &str,

@@ -40,6 +40,7 @@ pub use rfc2833::{DtmfSymbol, TelephoneEvent};
 pub struct Rfc2833Receiver {
     /// The event code of the in-progress press, if any (used to dedup).
     active: Option<u8>,
+    history: flowcat_core::sip::events::PressHistory,
     /// Whether the end packet for the active event has already fired.
     fired_end: bool,
     /// The last fully-recognized symbol (covers A–D, unlike `Frame::InputDtmf`).
@@ -55,6 +56,13 @@ impl Rfc2833Receiver {
     /// The most recent fully-recognized DTMF symbol (including A–D).
     pub fn last_symbol(&self) -> Option<DtmfSymbol> {
         self.last_symbol
+    }
+
+    /// With RTP metadata, distinguish repeated presses of the same key.
+    pub fn on_rtp(&mut self, ssrc: u32, timestamp: u32, payload: &[u8]) -> Option<Frame> {
+        let symbol = self.history.complete(ssrc, timestamp, payload)?;
+        self.last_symbol = Some(symbol);
+        symbol.to_keypad_entry().map(Frame::InputDtmf)
     }
 
     /// Feed one `telephone-event` payload. Returns `Some(Frame::InputDtmf(..))`
@@ -222,6 +230,17 @@ impl InbandDtmfDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_rx_timestamp_distinguishes_repeated_digits() {
+        let mut rx = Rfc2833Receiver::new();
+        let end = [1, 138, 0, 160];
+        for ts in [10, 20] {
+            assert_eq!(dtmf_key(rx.on_rtp(7, ts, &end)), KeypadEntry::One);
+        }
+        assert!(rx.on_rtp(7, 10, &end).is_none());
+        assert_eq!(dtmf_key(rx.on_rtp(8, 10, &end)), KeypadEntry::One);
+    }
 
     /// `Frame` has no `PartialEq` (it carries `Arc<dyn CustomFrame>`), so unwrap
     /// the keypad entry out of a `Frame::InputDtmf` for comparison.

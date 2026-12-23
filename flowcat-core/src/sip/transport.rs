@@ -41,6 +41,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::{
+    events::{self, EventSink, KeypadReceiver},
+    rtp::RtpPacket,
+};
 use crate::error::FlowcatError;
 use crate::sip::rtp::{depacketize, JitterBuffer, RtpSender};
 use crate::sip::sdp::{EventMaps, G711Codec};
@@ -73,6 +77,7 @@ const OUTBOUND_CHAN_DEPTH: usize = 64;
 /// Construct via [`SipTransport::start`] from a bound RTP socket + the negotiated
 /// session parameters. See the module docs for the task/channel layout.
 pub struct SipTransport {
+    keypad: Option<KeypadReceiver>,
     events: Option<EventMaps>,
     /// Carrier-side Call-ID, surfaced once as [`MediaIn::StreamStart`].
     call_id: String,
@@ -113,6 +118,11 @@ impl SipTransport {
         Self::start_with_events(socket, peer, codec, call_id, hangup, None)
     }
 
+    /// Take the exclusive digit receiver before handing the transport to the pipeline.
+    pub fn take_keypad(&mut self) -> Option<KeypadReceiver> {
+        self.keypad.take()
+    }
+
     /// Negotiated telephone event formats, if both peers agreed to them.
     pub fn event_maps(&self) -> Option<EventMaps> {
         self.events
@@ -131,16 +141,25 @@ impl SipTransport {
         let (inbound_tx, inbound_rx) = mpsc::channel::<AudioChunk>(INBOUND_CHAN_DEPTH);
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<i16>>(OUTBOUND_CHAN_DEPTH);
 
+        let (sink, keypad) = match events {
+            Some(maps) => {
+                let (sink, keys) = events::channel(maps.receive, hangup.clone());
+                (Some(sink), Some(keys))
+            }
+            None => (None, None),
+        };
         let rx_task = tokio::spawn(rx_loop(
             socket.clone(),
             peer,
             codec,
             inbound_tx,
+            sink,
             hangup.clone(),
         ));
         let tx_task = tokio::spawn(tx_loop(socket, peer, codec, outbound_rx, hangup.clone()));
 
         Self {
+            keypad,
             events,
             call_id,
             started: false,
@@ -225,126 +244,126 @@ fn encode_g711(codec: G711Codec, pcm: &[i16]) -> Vec<u8> {
     }
 }
 
-/// RX task: inbound RTP → symmetric-source filter → jitter buffer → G.711 decode
-/// → 8 kHz `AudioChunk` forwarded to `recv`. Ends on hangup or socket error.
+struct RxState {
+    codec: G711Codec,
+    audio: mpsc::Sender<AudioChunk>,
+    events: Option<EventSink>,
+}
+
+impl RxState {
+    async fn dispatch_released(&mut self, packet: RtpPacket) -> Result<(), ()> {
+        if packet.payload_type == self.codec.payload_type() {
+            let pcm = decode_g711(self.codec, &packet.payload);
+            if !pcm.is_empty() {
+                let chunk = AudioChunk::new(pcm, CARRIER_RATE);
+                if self.events.is_some() {
+                    // Keep the UDP reader responsive to keypad input on overload.
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = self.audio.try_send(chunk) {
+                        return Err(());
+                    }
+                } else {
+                    self.audio.send(chunk).await.map_err(|_| ())?;
+                }
+            }
+        } else if let Some(events) = &mut self.events {
+            if packet.payload_type == events.format.pt {
+                events.accept(packet.ssrc, packet.timestamp, &packet.payload);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reorder speech and keypad reports in the same sequence space. An idle
+/// deadline releases the last reports even when the peer suppresses silence.
 async fn rx_loop(
     socket: Arc<UdpSocket>,
     initial_peer: SocketAddr,
     codec: G711Codec,
-    inbound_tx: mpsc::Sender<AudioChunk>,
+    audio: mpsc::Sender<AudioChunk>,
+    events: Option<EventSink>,
     hangup: CancellationToken,
 ) {
+    let mut state = RxState {
+        codec,
+        audio,
+        events,
+    };
     let mut jitter = JitterBuffer::new();
-    // Symmetric RTP: lock onto the peer. We seed with the SDP peer, but learn the
-    // real source from the first packet (handles NAT'd source ports). Packets
-    // from any other address are dropped.
-    let mut learned_peer: Option<SocketAddr> = None;
-    // Track the RTP SSRC so a mid-call change (gateway restart / re-INVITE / hold
-    // resume) resets the jitter buffer — otherwise the new stream's sequence
-    // numbers are unrelated to the old and get dropped as "late" → audio dropout.
-    let mut current_ssrc: Option<u32> = None;
+    let mut learned_peer = None;
+    let mut current_ssrc = None;
     let mut buf = vec![0u8; RTP_RECV_BUF];
+    let mut deadline = None;
 
     loop {
         let (len, src) = tokio::select! {
+            biased;
             _ = hangup.cancelled() => break,
-            r = socket.recv_from(&mut buf) => match r {
-                Ok(v) => v,
-                // Socket error is terminal for this leg; drop the sender so
-                // `recv` sees the channel close and yields Stop.
-                Err(e) => {
-                    tracing::debug!(error = %e, "SIP RTP recv error; ending RX loop");
-                    break;
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                deadline = None;
+                for packet in jitter.drain() {
+                    if state.dispatch_released(packet).await.is_err() {return;}
                 }
+                continue;
+            }
+            result = socket.recv_from(&mut buf) => match result {
+                Ok(v) => v,
+                Err(_) => break,
             },
         };
-
-        // Learn / enforce the symmetric peer.
-        match learned_peer {
-            None => {
-                // First packet: adopt its source (even if it differs from the SDP
-                // peer's port, which is common behind NAT).
-                if src != initial_peer {
-                    tracing::debug!(
-                        sdp_peer = %initial_peer, learned = %src,
-                        "symmetric RTP: learned peer source differs from SDP"
-                    );
-                }
-                learned_peer = Some(src);
-            }
-            Some(p) if src != p => {
-                // Spoofed / stray packet from a different source — drop it.
-                tracing::trace!(expected = %p, got = %src, "dropping RTP from foreign source");
-                continue;
-            }
-            _ => {}
-        }
-
-        let pkt = match depacketize(&buf[..len]) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::trace!(error = %e, "dropping malformed RTP packet");
-                continue;
-            }
-        };
-
-        // Only negotiated speech can enter the G.711 jitter/decode path.
-        if pkt.payload_type != codec.payload_type() {
+        if src.ip() != initial_peer.ip() || learned_peer.is_some_and(|p| p != src) {
             continue;
         }
-
-        // SSRC change mid-call (gateway restart / re-INVITE / hold resume): flush
-        // the old stream's tail, then reset the jitter window so the new stream's
-        // unrelated (often lower) sequence numbers aren't dropped as "late".
-        match current_ssrc {
-            Some(s) if s != pkt.ssrc => {
-                tracing::debug!(
-                    old = s,
-                    new = pkt.ssrc,
-                    "RTP SSRC changed; resetting jitter buffer"
-                );
-                for released in jitter.drain() {
-                    let pcm = decode_g711(codec, &released.payload);
-                    if !pcm.is_empty()
-                        && inbound_tx
-                            .send(AudioChunk::new(pcm, CARRIER_RATE))
-                            .await
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-                jitter.reset();
-                current_ssrc = Some(pkt.ssrc);
-            }
-            None => current_ssrc = Some(pkt.ssrc),
-            _ => {}
-        }
-
-        // Through the jitter buffer (reorder/dedupe/drop-late), then decode each
-        // released frame and forward it. Usually 0 or 1 frames out per packet.
-        for released in jitter.push(pkt) {
-            let pcm = decode_g711(codec, &released.payload);
-            if pcm.is_empty() {
+        let Ok(pkt) = depacketize(&buf[..len]) else {
+            continue;
+        };
+        // Only valid speech can teach a translated port. An event alone must
+        // come from the SDP endpoint or the previously learned speech peer.
+        if pkt.payload_type == codec.payload_type() {
+            if pkt.payload.is_empty() {
                 continue;
             }
-            if inbound_tx
-                .send(AudioChunk::new(pcm, CARRIER_RATE))
-                .await
-                .is_err()
+        } else {
+            if learned_peer.is_none() && src != initial_peer {
+                continue;
+            }
+            if !state
+                .events
+                .as_ref()
+                .is_some_and(|e| e.format.pt == pkt.payload_type && e.valid(&pkt.payload))
             {
-                // Consumer (the Call loop) is gone; nothing more to do.
+                continue;
+            }
+        }
+        learned_peer = Some(src);
+        if current_ssrc
+            .replace(pkt.ssrc)
+            .is_some_and(|old| old != pkt.ssrc)
+        {
+            for packet in jitter.drain() {
+                if state.dispatch_released(packet).await.is_err() {
+                    return;
+                }
+            }
+            jitter.reset();
+        }
+        let released = jitter.push(pkt);
+        if state.events.is_some() && (deadline.is_none() || !released.is_empty()) {
+            deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL * 4);
+        }
+        for packet in released {
+            if state.dispatch_released(packet).await.is_err() {
                 return;
             }
         }
     }
-
-    // On the way out, flush anything still in the jitter window so trailing audio
-    // isn't lost, then let the sender drop (signals end-of-media to `recv`).
-    for released in jitter.drain() {
-        let pcm = decode_g711(codec, &released.payload);
-        if !pcm.is_empty() {
-            let _ = inbound_tx.send(AudioChunk::new(pcm, CARRIER_RATE)).await;
+    // The receiver prioritizes hangup over any pending key.
+    if state.events.is_some() {
+        return;
+    }
+    for packet in jitter.drain() {
+        if state.dispatch_released(packet).await.is_err() {
+            return;
         }
     }
 }
@@ -435,6 +454,137 @@ mod tests {
         let a_addr = a.local_addr().unwrap();
         let b_addr = b.local_addr().unwrap();
         (a, a_addr, b, b_addr)
+    }
+
+    use crate::sip::sdp::EventFormat;
+    use crate::KeypadEntry::{One, Pound};
+
+    fn maps() -> EventMaps {
+        EventMaps {
+            receive: EventFormat {
+                pt: 101,
+                allowed: 0x802,
+            },
+            send: EventFormat {
+                pt: 110,
+                allowed: 0x802,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn event_rx_reorders_wraps_and_drains_repeated_keys() {
+        let (sock, addr, peer, remote) = socket_pair().await;
+        let mut tr = SipTransport::start_with_events(
+            sock,
+            remote,
+            G711Codec::Pcma,
+            "test".into(),
+            CancellationToken::new(),
+            Some(maps()),
+        );
+        let mut keys = tr.take_keypad().unwrap();
+        assert!(tr.take_keypad().is_none());
+        assert!(matches!(tr.recv().await, Some(MediaIn::StreamStart { .. })));
+        for (seq, ts, ssrc, pt, bytes) in [
+            (65533, 100, 7, 101, &[1, 10, 0, 160][..]),
+            (65535, 100, 7, 101, &[1, 138, 1, 64]),
+            (65534, 100, 7, 101, &[1, 138, 1, 64]),
+            (0, 100, 7, 101, &[1, 138, 1, 64]),
+            (1, 500, 7, 101, &[1, 138, 1, 64]),
+            (2, 500, 7, 101, &[1, 138, 1, 64]),
+            (3, 900, 7, 101, &[1, 10, 0, 160]),
+            (4, 1200, 7, 101, &[1, 138, 0]),
+            (5, 1500, 7, 101, &[1, 138, 0, 0]),
+            (6, 1800, 7, 101, &[2, 138, 0, 160]),
+            (7, 2100, 7, 110, &[1, 138, 0, 160]),
+            (8, 2400, 7, 8, &[213; 160]),
+            (0, 100, 8, 101, &[11, 138, 0, 160]),
+        ] {
+            let packet = RtpSender::with_seeds(pt, ssrc, seq, ts).packetize(bytes);
+            peer.send_to(&packet, addr).await.unwrap();
+        }
+        let wait = std::time::Duration::from_secs(2);
+        for expected in [One, One, Pound] {
+            assert_eq!(
+                tokio::time::timeout(wait, keys.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(
+            matches!(tokio::time::timeout(wait,tr.recv()).await.unwrap(),Some(MediaIn::Audio(c)) if c.pcm.len()==160)
+        );
+        assert!(tokio::time::timeout(FRAME_INTERVAL, keys.recv())
+            .await
+            .is_err());
+        assert!(tokio::time::timeout(FRAME_INTERVAL, tr.recv())
+            .await
+            .is_err());
+        drop(tr);
+        assert_eq!(keys.recv().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn event_rx_overflow_fails_closed_and_hangup_discards_keys() {
+        for overflow in [true, false] {
+            let stop = CancellationToken::new();
+            let (mut sink, mut keys) = super::super::events::channel(maps().receive, stop.clone());
+            for i in 0..=32 {
+                sink.accept(7, i, &[1, 138, 0, 160]);
+                if !overflow {
+                    stop.cancel();
+                    break;
+                }
+            }
+            if overflow {
+                assert!(keys.recv().await.is_err());
+            } else {
+                assert_eq!(keys.recv().await.unwrap(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn event_rx_full_audio_queue_does_not_block_keys() {
+        let (audio, _rx) = mpsc::channel(1);
+        let (sink, mut keys) = events::channel(maps().receive, CancellationToken::new());
+        let mut state = RxState {
+            codec: G711Codec::Pcmu,
+            audio,
+            events: Some(sink),
+        };
+        tokio::time::timeout(FRAME_INTERVAL, async {
+            for pt in [0, 0, 101] {
+                let wire = RtpSender::new(pt).packetize(&[1, 138, 0, 160]);
+                state
+                    .dispatch_released(depacketize(&wire).unwrap())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(keys.recv().await.unwrap(), Some(One));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn event_rx_padding_cannot_supply_a_missing_duration_byte() {
+        for (body, expected) in [
+            (&[1, 138, 0, 1][..], Some(&[1, 138, 0][..])),
+            (&[1, 138, 0, 160, 0, 2], Some(&[1, 138, 0, 160])),
+            (&[1, 138, 0, 0], None),
+            (&[1, 138, 0, 9], None),
+        ] {
+            let mut packet = RtpSender::new(101).packetize(body);
+            packet[0] |= 0x20;
+            assert_eq!(
+                depacketize(&packet).ok().map(|p| p.payload).as_deref(),
+                expected
+            );
+        }
     }
 
     /// A fed RTP stream → `recv` yields StreamStart then decoded Audio @ 8000.

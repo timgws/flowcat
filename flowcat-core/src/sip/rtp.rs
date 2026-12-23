@@ -189,13 +189,22 @@ pub fn depacketize(buf: &[u8]) -> Result<RtpPacket, RtpParseError> {
         }
     }
 
+    let mut end = buf.len();
+    if b0 & 0x20 != 0 {
+        let padding = usize::from(buf[end - 1]);
+        if padding == 0 || padding > end - offset {
+            return Err(RtpParseError::Truncated);
+        }
+        end -= padding;
+    }
+
     Ok(RtpPacket {
         payload_type,
         seq,
         timestamp,
         ssrc,
         marker,
-        payload: buf[offset..].to_vec(),
+        payload: buf[offset..end].to_vec(),
     })
 }
 
