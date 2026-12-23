@@ -39,6 +39,8 @@ realtime-novasonic = ["dep:tokio", "dep:base64"]
 # stt — see PROVIDERS.md §2 for the (D)istinct-vs-(W)rapper triage.
 # Streaming-WS providers carry tokio-tungstenite; Whisper-HTTP/REST carry reqwest;
 # google/nvidia(riva) carry tonic (gRPC); whisper-local carries whisper-rs (C build).
+stt-fish = ["dep:tokio", "dep:tokio-tungstenite", "dep:rmp-serde", "dep:serde_bytes"]
+tts-fish-live = ["dep:tokio", "dep:tokio-tungstenite", "dep:rmp-serde", "dep:serde_bytes"]
 stt-deepgram      = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio"]  # (D) ref impl
 stt-assemblyai    = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio"]  # (D) WS
 stt-gladia        = ["dep:reqwest", "dep:tokio-tungstenite", "dep:tokio"]  # (D) WS
@@ -141,12 +143,14 @@ brain-http = ["dep:reqwest", "dep:tokio", "tokio/rt-multi-thread"]
 # §6: `--features stt-all,tts-all,llm-all` must compile every stub; whisper-local's
 # C build (cmake) is the one toolchain caveat, see §5).
 stt-all = [
+    "stt-fish",
     "stt-deepgram", "stt-assemblyai", "stt-gladia", "stt-soniox", "stt-speechmatics",
     "stt-cartesia", "stt-azure", "stt-gradium", "stt-elevenlabs", "stt-sarvam",
     "stt-mistral", "stt-openai", "stt-groq", "stt-fal", "stt-speaches", "stt-xai",
     "stt-google", "stt-nvidia", "stt-aws-transcribe", "stt-whisper-local",
 ]
 tts-all = [
+    "tts-fish-live",
     "tts-cartesia", "tts-elevenlabs", "tts-deepgram", "tts-rime", "tts-asyncai",
     "tts-gradium", "tts-soniox", "tts-resemble", "tts-openai", "tts-groq", "tts-xai",
     "tts-speaches", "tts-kitten",
@@ -173,6 +177,8 @@ realtime-all = [
 obs-all      = ["obs-otel", "obs-sentry", "obs-langfuse"]
 
 [dependencies]
+rmp-serde = { version = "1", optional = true }
+serde_bytes = { version = "0.11", optional = true }
 # Always on: the frozen service traits + Frame enum the impls build against.
 flowcat-core = { path = "../flowcat-core", version = "0.1.1" }
 async-trait = "0.1"

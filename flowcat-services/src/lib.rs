@@ -29,6 +29,8 @@
 // `#[must_use]`; newer clippy flags the generated code, not ours.
 #![allow(clippy::double_must_use)]
 
+#[cfg(any(feature = "stt-fish", feature = "tts-fish-live"))]
+mod fish;
 pub mod realtime;
 
 pub mod stt;

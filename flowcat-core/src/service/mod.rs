@@ -10,6 +10,10 @@
 //! crates extend.
 
 pub mod adapters;
+mod streaming;
+pub use streaming::*;
+mod text_aggregation;
+pub use text_aggregation::{Aggregation, AggregationStrategy};
 
 use std::sync::Arc;
 
@@ -38,6 +42,15 @@ pub type Tool = ToolDecl;
 /// then final `Transcription`. Mirrors pipecat `STTService`.
 #[async_trait]
 pub trait SttService: Send {
+    /// Advertise an independent event stream to the cascaded adapters.
+    fn streaming_mode(&self) -> Option<Endpointing> {
+        None
+    }
+    /// Start one owned worker. Dropping its session cancels pending network I/O.
+    fn open_stream(&mut self) -> Result<Session<SttCommand>> {
+        Err(crate::FlowcatError::Session("streaming unsupported".into()))
+    }
+
     fn name(&self) -> &str;
     async fn start(&mut self, params: &StartParams) -> Result<()>;
     /// Feed one audio chunk; transcript frames are returned for the processor to
@@ -62,6 +75,15 @@ pub trait SttService: Send {
 /// `TtsAudio`*, `TtsStopped`. Mirrors pipecat `TTSService`.
 #[async_trait]
 pub trait TtsService: Send {
+    /// Advertise an independent event stream to the cascaded adapters.
+    fn aggregation(&self) -> Option<Aggregation> {
+        None
+    }
+    /// Start one owned worker. Dropping its session cancels pending network I/O.
+    fn open_stream(&mut self) -> Result<Session<TtsCommand>> {
+        Err(crate::FlowcatError::Session("streaming unsupported".into()))
+    }
+
     fn name(&self) -> &str;
     fn sample_rate(&self) -> u32;
     async fn start(&mut self, params: &StartParams) -> Result<()>;
@@ -93,6 +115,15 @@ pub trait LlmService: Send {
 
 #[async_trait]
 impl SttService for Box<dyn SttService> {
+    /// Advertise an independent event stream to the cascaded adapters.
+    fn streaming_mode(&self) -> Option<Endpointing> {
+        (**self).streaming_mode()
+    }
+    /// Start one owned worker. Dropping its session cancels pending network I/O.
+    fn open_stream(&mut self) -> Result<Session<SttCommand>> {
+        (**self).open_stream()
+    }
+
     fn name(&self) -> &str {
         (**self).name()
     }
@@ -112,6 +143,15 @@ impl SttService for Box<dyn SttService> {
 
 #[async_trait]
 impl TtsService for Box<dyn TtsService> {
+    /// Advertise an independent event stream to the cascaded adapters.
+    fn aggregation(&self) -> Option<Aggregation> {
+        (**self).aggregation()
+    }
+    /// Start one owned worker. Dropping its session cancels pending network I/O.
+    fn open_stream(&mut self) -> Result<Session<TtsCommand>> {
+        (**self).open_stream()
+    }
+
     fn name(&self) -> &str {
         (**self).name()
     }
