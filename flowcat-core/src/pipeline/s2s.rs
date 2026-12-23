@@ -1762,7 +1762,9 @@ mod tests {
         collect(&sent, &tool_results, &raw_results, &captured)
     }
 
-    #[tokio::test]
+    // Scripted socket tests use virtual time so scheduling delays cannot
+    // trigger the fallback hangup before the scripted realtime responses.
+    #[tokio::test(start_paused = true)]
     async fn s2s_pipeline_matches_golden_audio_and_finalize() {
         let pipeline = run_pipeline_scenario1().await;
 
@@ -1845,7 +1847,7 @@ mod tests {
     /// — never one committed bubble per word. (Scripted deltas "I'd " + "like to
     /// end now" → interim "I'd " then "I'd like to end now"; `.completed` →
     /// final "I'd like to end now".)
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn user_transcription_streams_one_interim_line_then_finalizes() {
         let sent = Arc::new(Mutex::new(Vec::<WsOut>::new()));
         let recorder = Arc::new(UserTranscriptRecorder::default());
@@ -2042,7 +2044,7 @@ mod tests {
     /// at `response.done`/Usage), and a `BotStoppedSpeaking` is emitted so the UI's
     /// "speaking…" indicator clears — never one bubble per delta. (MockRealtime
     /// scripts a single `BotText` then `Usage`.)
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bot_transcript_coalesces_into_one_final_and_signals_stopped() {
         let sent = Arc::new(Mutex::new(Vec::<WsOut>::new()));
         let recorder = Arc::new(BotTranscriptRecorder::default());
@@ -2135,7 +2137,7 @@ mod tests {
         (caps, adv)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn s2s_pipeline_matches_golden_mcp_relay_not_transition() {
         let (pipeline, pipe_adv) = run_pipeline_scenario2().await;
 
@@ -2377,7 +2379,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_rebases_session_with_text_digest_on_budget() {
         let seen = SeenPrompts::default();
         let s2s = build_s2s_task_with_observers(
@@ -2424,7 +2426,7 @@ mod tests {
         assert!(rebased.1.iter().any(|n| n == END_TOOL));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_off_by_default_never_rebases() {
         let seen = SeenPrompts::default();
         let s2s = build_s2s_task_with_observers(
@@ -2452,7 +2454,7 @@ mod tests {
         assert_eq!(seen[0].0, "You are a test agent.");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_rebases_on_session_age() {
         let seen = SeenPrompts::default();
         // Budget + turn triggers off; the session-age trigger alone drives the re-base.
@@ -2571,7 +2573,7 @@ mod tests {
 
     /// A long call that trips the budget twice: the first re-base spawns an LLM
     /// summary; a later re-base carries that folded summary (not just verbatim).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_folds_llm_summary_into_a_later_rebase() {
         let seen = SeenPrompts::default();
         let mut cfg =
@@ -2632,7 +2634,7 @@ mod tests {
     /// A graph transition during a call: ContextRelay enriches the brain's transition
     /// reprompt so the destination node still has the conversation (it would otherwise
     /// reopen blank on Gemini). Budget kept high so no self-compaction fires.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_enriches_a_brain_transition_with_the_digest() {
         let seen = SeenPrompts::default();
         let mut cfg = ContextRelayConfig::new(Arc::new(StubCompactor));
@@ -2693,7 +2695,7 @@ mod tests {
 
     /// The turn-count fallback re-bases even with no token budget (a provider that
     /// reports usage without `input_tokens`).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn context_relay_rebases_on_turn_count_without_a_budget_signal() {
         let seen = SeenPrompts::default();
         let mut cfg = ContextRelayConfig::new(Arc::new(StubCompactor));
