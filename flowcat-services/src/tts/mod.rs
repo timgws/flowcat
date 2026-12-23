@@ -21,6 +21,10 @@ pub mod cartesia;
 pub use cartesia::{CartesiaTts, CartesiaTtsBuilder};
 
 // --- (D)istinct streaming-WebSocket TTS (PROVIDERS.md §3) ---
+#[cfg(feature = "tts-fish-live")]
+pub mod fish_live;
+#[cfg(feature = "tts-fish-live")]
+pub use fish_live::FishLiveTts;
 #[cfg(feature = "tts-elevenlabs")]
 pub mod elevenlabs;
 #[cfg(feature = "tts-elevenlabs")]
