@@ -741,7 +741,10 @@ impl FrameProcessor for UserContextAggregator {
             // forwarded) so the LLM fires exactly once per turn — never also on a raw
             // Transcription. Observers already saw it via on_process at STT + here.
             let frame = Frame::LlmContext(Arc::new(snapshot));
-            let tag = self.generation.as_ref().map(|rx| *rx.borrow());
+            let tag = env
+                .meta
+                .generation()
+                .or_else(|| self.generation.as_ref().map(|rx| *rx.borrow()));
             link.push(FrameMeta::tagged(&frame, tag), frame, Direction::Downstream)
                 .await;
             return Ok(());
@@ -1094,6 +1097,51 @@ struct SpeechOutputGate {
     last: u64,
 }
 impl SpeechOutputGate {
+    fn spawn<T: MediaTransport + 'static>(
+        mut transport: SharedTransport<T>,
+        mut clock: watch::Receiver<u64>,
+        turn: TurnMute,
+        notifier: Option<BotSpeakingNotifier>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (ack, cleared) = watch::channel(0);
+        let gate = Self {
+            current: clock.clone(),
+            cleared,
+            last: 0,
+        };
+        let worker = tokio::spawn(async move {
+            while clock.changed().await.is_ok() {
+                let id = *clock.borrow_and_update();
+                if let Some(n) = &notifier {
+                    n.on_interruption();
+                }
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), transport.send_clear())
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = turn.0.end_tx.send(Frame::Cancel {
+                        reason: Some("carrier clear failed".into()),
+                    });
+                    return;
+                }
+                turn.take_bot_until();
+                turn.0
+                    .synthesizing
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                if turn
+                    .0
+                    .muted
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = turn.0.end_tx.send(Frame::SttMute(false));
+                }
+                ack.send_replace(id);
+            }
+        });
+        (gate, worker)
+    }
+
     async fn admit(&mut self, tag: u64) -> bool {
         if *self.current.borrow() != tag {
             return false;
@@ -1117,7 +1165,7 @@ struct CascadedToolBridge {
     /// [`ToolResult`] returns — so the rolling context can record the
     /// `assistant`+`tool_calls` turn OpenAI requires before the `tool` result.
     /// Transition/end ACKs drop their entry without emitting a tool message.
-    pending: std::collections::HashMap<String, (String, Value)>,
+    pending: std::collections::HashMap<(Option<u64>, String), (String, Value)>,
 }
 
 impl CascadedToolBridge {
@@ -1164,13 +1212,15 @@ impl FrameProcessor for CascadedToolBridge {
                     if obsolete() {
                         break;
                     }
-                    if !c.tool_call_id.is_empty() && self.pending.contains_key(&c.tool_call_id) {
+                    if !c.tool_call_id.is_empty()
+                        && self.pending.contains_key(&(tag, c.tool_call_id.clone()))
+                    {
                         continue;
                     }
                     // Track the call so its result can be paired into a valid
                     // assistant→tool_calls→tool exchange when it returns.
                     self.pending.insert(
-                        c.tool_call_id.clone(),
+                        (tag, c.tool_call_id.clone()),
                         (c.function_name.clone(), c.arguments.clone()),
                     );
                     let frame = Frame::Custom(Arc::new(ModelToolCall {
@@ -1209,7 +1259,7 @@ impl FrameProcessor for CascadedToolBridge {
             // ---- Upstream: a tool result from the brain ----
             Frame::Custom(c) if c.as_any().is::<ToolResult>() => {
                 let tr = c.as_any().downcast_ref::<ToolResult>().unwrap();
-                if !self.pending.contains_key(&tr.id) {
+                if !self.pending.contains_key(&(tag, tr.id.clone())) {
                     return Ok(());
                 }
                 // A `{status: moved|stay|ended}` envelope is a transition/stay/end
@@ -1222,7 +1272,7 @@ impl FrameProcessor for CascadedToolBridge {
                         // Record the assistant `tool_calls` turn (if we tracked it)
                         // so the tool result has a valid call to answer, then the
                         // result itself, then re-run for the continuation.
-                        if let Some((name, args)) = self.pending.remove(&tr.id) {
+                        if let Some((name, args)) = self.pending.remove(&(tag, tr.id.clone())) {
                             ctx.push_assistant_tool_call(&tr.id, &name, &args);
                         }
                         ctx.push_tool_result(&tr.id, &tr.result);
@@ -1233,7 +1283,7 @@ impl FrameProcessor for CascadedToolBridge {
                     // Transition/stay/end ACK — no `tool` message is appended (the
                     // transition re-runs via its paired Reprompt); drop the tracked
                     // call so it can't leave a dangling `tool_calls`.
-                    self.pending.remove(&tr.id);
+                    self.pending.remove(&(tag, tr.id.clone()));
                 }
             }
 
@@ -1682,6 +1732,10 @@ where
 
     let generation_tx = tts.aggregation().map(|_| watch::channel(0).0);
     let generation = generation_tx.as_ref().map(|tx| tx.subscribe());
+    let (gate, reactor) = generation
+        .clone()
+        .map(|clock| SpeechOutputGate::spawn(shared.clone(), clock, turn_mute.clone(), None))
+        .unzip();
     // 7. Build the processor chain: the cascaded inner chain wrapped with the
     //    realtime path's outer processors + the LLM↔brain bridge.
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
@@ -1718,14 +1772,17 @@ where
         } else {
             TtsProcessor::new(tts)
         }),
-        Box::new(CascadedTransportOutput::new(
-            shared.clone(),
-            tts_rate,
-            carrier_rate,
-            state.clone(),
-            end_tx.clone(),
-            turn_mute.clone(),
-        )),
+        Box::new(
+            CascadedTransportOutput::new(
+                shared.clone(),
+                tts_rate,
+                carrier_rate,
+                state.clone(),
+                end_tx.clone(),
+                turn_mute.clone(),
+            )
+            .with_speech_gate(gate),
+        ),
         Box::new(RecorderProcessor::new(state.clone())),
         Box::new(TranscriptProcessor::new(state.clone())),
         Box::new(FinalizeProcessor::new(
@@ -1764,7 +1821,7 @@ where
     Ok(CascadedTask {
         task,
         pump,
-        reactor: None,
+        reactor,
     })
 }
 
@@ -1851,12 +1908,6 @@ where
     let continuous = stt.streaming_mode() == Some(crate::service::Endpointing::Provider);
     let (generation_tx, generation_rx) = watch::channel(0_u64);
     let generation = streaming.then_some(generation_rx.clone());
-    let (clear_tx, clear_rx) = watch::channel(0);
-    let gate = streaming.then(|| SpeechOutputGate {
-        current: generation_rx.clone(),
-        cleared: clear_rx,
-        last: 0,
-    });
     let vad = vad
         .with_speech_generation(streaming.then_some(generation_tx.clone()))
         .with_interrupt_flag(interrupt_flag.clone())
@@ -1868,45 +1919,31 @@ where
     // seconds. This task is woken synchronously at VAD detection, flushes the
     // carrier immediately, and arms the stale-audio latch (cleared when the
     // frame-path Interruption reaches the sink).
-    let reactor = {
+    let (gate, reactor) = if streaming {
+        let (gate, reactor) = SpeechOutputGate::spawn(
+            shared.clone(),
+            generation_rx,
+            turn_mute.clone(),
+            Some(bot_notifier.clone()),
+        );
+        (Some(gate), reactor)
+    } else {
         let mut transport = shared.clone();
         let notifier = bot_notifier.clone();
         let latch = suppress_latch.clone();
-        let notify = interrupt_notify.clone();
-        let hangup = end_tx.clone();
-        tokio::spawn(async move {
-            if streaming {
-                let mut clock = generation_rx;
-                while clock.changed().await.is_ok() {
-                    let id = *clock.borrow_and_update();
-                    notifier.on_interruption();
-                    if !matches!(
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            transport.send_clear()
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        let _ = hangup.send(Frame::Cancel {
-                            reason: Some("carrier clear failed".into()),
-                        });
-                        return;
+        (
+            None,
+            tokio::spawn(async move {
+                loop {
+                    interrupt_notify.notified().await;
+                    latch.arm();
+                    if let Err(e) = transport.send_clear().await {
+                        tracing::debug!(error = %e, "reactor send_clear failed");
                     }
-                    clear_tx.send_replace(id);
+                    notifier.on_interruption();
                 }
-                return;
-            }
-            loop {
-                notify.notified().await;
-                tracing::debug!("barge-in reactor: immediate carrier flush");
-                latch.arm();
-                if let Err(e) = transport.send_clear().await {
-                    tracing::debug!(error = %e, "reactor send_clear failed");
-                }
-                notifier.on_interruption();
-            }
-        })
+            }),
+        )
     };
 
     let summarizer = config
@@ -2699,6 +2736,21 @@ mod tests {
         assert!(downstream.system.try_recv().is_ok());
         assert!(downstream.system.try_recv().is_err());
         tx.send_replace(1);
+        bridge
+            .process_frame(
+                Envelope {
+                    meta: FrameMeta::tagged(&call, Some(1)),
+                    frame: call,
+                    direction: Direction::Downstream,
+                },
+                &link,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            downstream.system.try_recv().unwrap().meta.generation(),
+            Some(1)
+        );
         let result = Frame::Custom(Arc::new(ToolResult {
             id: "1".into(),
             result: json!({"done":true}),

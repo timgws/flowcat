@@ -57,7 +57,9 @@ impl Recognition {
                         if matches!(event,Frame::UserStartedSpeaking) {
                             if let Some(clock)=&generation {clock.send_modify(|id|*id+=1);}
                         }
-                        if matches!(event,Frame::Error{..}) {link.push_up(event).await;} else {link.push_down(event).await;}
+                        let direction=if matches!(event,Frame::Error{..}) {Direction::Upstream} else {Direction::Downstream};
+                        let origin=generation.as_ref().map(|clock| *clock.borrow());
+                        link.push(FrameMeta::tagged(&event,origin),event,direction).await;
                     }
                     if let Err(e) = session.join().await {
                         link.push_error(format!("stt: {e}"), false).await;
@@ -983,6 +985,28 @@ mod streaming_tests {
     }
 
     struct Synth;
+    #[tokio::test]
+    async fn streaming_transcription_carries_original_turn() {
+        let (link, mut rx) = test_link();
+        let (tx, clock) = watch::channel(4);
+        let s = Session::spawn(3, |_, events| async move {
+            events
+                .send(Frame::Transcription {
+                    text: "first".into(),
+                    user_id: "u".into(),
+                    language: None,
+                    final_: true,
+                })
+                .await
+                .unwrap();
+            events.send(Frame::UserStartedSpeaking).await.unwrap();
+            Ok(())
+        });
+        let worker = Recognition::spawn(s, link, CancellationToken::new(), Some(tx));
+        worker.pump.await.unwrap();
+        assert_eq!(*clock.borrow(), 5);
+        assert_eq!(rx.normal.recv().await.unwrap().meta.generation(), Some(4));
+    }
     #[tokio::test]
     async fn streaming_failed_audio_closes_started_span() {
         let (link, mut rx) = test_link();

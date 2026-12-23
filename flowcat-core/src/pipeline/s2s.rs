@@ -956,11 +956,6 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
             return Ok(());
         };
         let generation = env.meta.generation();
-        if let (Some(clock), Some(id)) = (&self.generation, generation) {
-            if *clock.borrow() != id {
-                return Ok(());
-            }
-        }
         let reply = move |frame: Frame| async move {
             use crate::processor::frame::{Direction, FrameMeta};
             link.push(
@@ -970,6 +965,17 @@ impl<B: AgentBrain + 'static, Rl: ToolRelay + 'static> FrameProcessor for BrainP
             )
             .await;
         };
+        if let (Some(clock), Some(origin)) = (&self.generation, generation) {
+            if *clock.borrow() != origin {
+                // Retire the bridge's pending entry without executing an obsolete action.
+                reply(Frame::Custom(Arc::new(ToolResult {
+                    id: tc.id.clone(),
+                    result: json!({"status":"stay"}),
+                })))
+                .await;
+                return Ok(());
+            }
+        }
         let id = tc.id.clone();
         let name = tc.name.clone();
         let args = tc.args.clone();

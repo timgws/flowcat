@@ -45,6 +45,7 @@ fn required(name: &str) -> Result<String, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fish = required("FISH_API_KEY")?;
     let stt = FishStt::new(&fish).endpointing(Endpointing::Manual);
     let llm = OpenAiLlmBuilder::new(required("OPENAI_API_KEY")?)

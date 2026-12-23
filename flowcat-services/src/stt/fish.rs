@@ -793,6 +793,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires FISH_API_KEY and uses billable realtime ASR"]
     async fn live_zero_pcm_completes_without_transcript() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut stt = FishStt::new(std::env::var("FISH_API_KEY").expect("FISH_API_KEY"))
             .endpointing(Endpointing::Manual);
         let mut session = stt.open_stream().unwrap();
